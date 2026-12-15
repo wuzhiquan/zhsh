@@ -51,6 +51,11 @@ APP_BUILD = "2026-12-13"        # 本次改动的日期(同一天多次改动只
 # 更新日志(唯一出处): 点界面左上角品牌区「v2.5 · 挂机+副本」弹出。每次改版在最上面加一条。
 CHANGELOG = """\
 【v2.5】2026-12-13
+· 修复挂机死循环：点怪「毒蜂」进战斗后, 主循环下一轮又重进遇怪URL —— 但改版后
+  遇怪URL 只绑上一只已死怪, 每次都回「野怪不存在」→ 点返回游戏 → 回花场 → 点怪 →
+  又被丢弃……战斗永远没真正打(日志实锤: 点怪/怪已消失每秒交替, 6小时1击杀)。
+  现在点怪拿到的战斗页存入 pending, 主循环下一轮直接用它开打(30秒内有效, 被副本/
+  押镖插队拖太久就作废重找怪)。
 · 适配游戏改版「每只怪独立」：以前遇怪URL 可以反复点同一只怪，现在每只怪独立，
   打完那一只后原 URL 只会回「【战斗提醒】野怪不存在或已消失！」。
   主循环现在会自动点『返回游戏』回花场、再点怪物名字进入下一只战斗
@@ -6373,6 +6378,11 @@ class GameBot(DungeonMixin, QThread):
         # 以前写在 DungeonMixin 的类属性上 = 所有账号共用一个时间戳, 必须放实例上。
         self._next_tili_probe = 0
         self.next_recover_at = 0         # 下次允许自动走回挂机点的时间戳
+        # [v2.5 修复 2026-12-13] 花场页点怪拿到的战斗页, 主循环下一轮直接拿它开打。
+        # 遇怪URL 的 cmd 只绑「上一只已死怪」, 点完怪再重进遇怪URL 只会回「野怪不存在」,
+        # 刚点进去的战斗就白点了(日志实锤: 「点毒蜂进战斗」和「怪已消失」每秒交替刷屏)。
+        self._pending_battle_page = None
+        self._pending_battle_at = 0.0    # pending 页的时间戳: 超过 30 秒作废(被副本/押镖插队拖太久)
         self._next_injured_at = 0        # 下次允许尝试「受伤」恢复的时间戳(失败后退避, 免得刷屏)
         self.home_fails = 0              # 连续「回挂机点走不动」次数(空转看门狗)
         self._last_bad_txt = ""          # 上次记过日志的非战斗页正文
@@ -7173,7 +7183,16 @@ class GameBot(DungeonMixin, QThread):
                 self._calibrate_position()
 
             self.sig_action.emit(self.name, "进遇怪URL")
-            page = self.get(self.url)
+            # [v2.5 修复 2026-12-13] 上一轮刚点过怪 → 直接用点怪拿到的战斗页开打, 不重进遇怪URL。
+            # (遇怪URL 绑的是上一只已死怪, 重进只会再回「野怪不存在」, 刚点的战斗就丢了)
+            page = self._pending_battle_page
+            self._pending_battle_page = None
+            if page is not None and time.time() - self._pending_battle_at > 30:
+                page = None            # pending 拖太久(副本/押镖/暂停插了队) → 作废, 走正常找怪流程
+            if page is not None:
+                self.log("接上一轮点怪的战斗页, 直接开打")
+            if page is None:
+                page = self.get(self.url)
             if not self.running:
                 break
             if page is None:
@@ -7379,7 +7398,7 @@ class GameBot(DungeonMixin, QThread):
         当前页没有『攻击』按钮时, 这里负责两条恢复路径:
           1) 页面是「【战斗提醒】野怪不存在或已消失！」-> 点『返回游戏』回挂机点;
           2) 页面是花场页(有「你看到 … 请选择路口」) -> 抓第一只怪点进去。
-        点到怪就返回 True(调用方 continue, 下一轮重新拿页面开打);
+        点到怪就返回 True(调用方 continue, 下一轮直接拿 pending 战斗页开打);
         没点到返回 False, 交回原来的「非战斗页」兜底逻辑。"""
         p = page or ""
         t = page_text(p)
@@ -7414,6 +7433,11 @@ class GameBot(DungeonMixin, QThread):
                 np = self.get(self._abs(_hr))
                 if np is not None:
                     self.html = np
+                    # [v2.5 修复 2026-12-13] 战斗页存进 pending, 主循环下一轮直接拿它开打。
+                    # 只写 self.html 没用 —— 主循环取页用的是 page 变量, 而且下一轮会重进
+                    # 遇怪URL(cmd 只绑上一只已死怪 → 「野怪不存在」), 刚点的战斗就丢了。
+                    self._pending_battle_page = np
+                    self._pending_battle_at = time.time()
                 return True
         return False
 
