@@ -1,0 +1,19 @@
+{
+  "roles": {},
+  "order": [],
+  "dg": {
+    "low_hp": 30000,
+    "blood_low_delay": 8000,
+    "low_tili": 500000,
+    "step_delay": 50,
+    "fight_delay": 50,
+    "buy_tilibao": 22,
+    "supply_tili": 25,
+    "supply_holy": 1000,
+    "max_cycles": 3000,
+    "max_per_monster": 2000,
+    "frag_need": 30
+  },
+  "theme": "日",
+  "capture": false
+}

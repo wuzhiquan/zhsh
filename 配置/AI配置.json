@@ -1,0 +1,8 @@
+{
+  "on": false,
+  "key": "",
+  "base": "https://open.bigmodel.cn/api/paas/v4",
+  "model": "glm-4-flash",
+  "timeout": 8,
+  "gap": 8
+}
