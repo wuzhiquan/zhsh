@@ -1845,8 +1845,13 @@ def gate_candidates(page, markers, gate):
 
 
 def is_drop(text):
-    """判定链接文字是否为装备/材料掉落物(带等级后缀 / [ 包裹 / 精魄 / xN数量 / 数量词)"""
+    """判定链接文字是否为装备/材料掉落物(带等级后缀 / [ 包裹 / 精魄 / xN数量 / 数量词 / 宝箱)"""
     if "[" in text or "精魄" in text:
+        return True
+    if "宝箱" in text:
+        # 2026-12-14: 『龙城宝箱』『龙城精英宝箱』这类纯名字宝箱不带 xN/等级特征,
+        # 旧逻辑认不出它是掉落, 只能靠「恰好排在最后一条链接」的运气才捡得到 ——
+        # 龙城战役实测漏捡龙城宝箱。宝箱必是地上可捡物, 直接按硬特征识别。
         return True
     if re.search(r"\d+\s*级", text):              # 103级
         return True
@@ -3202,7 +3207,12 @@ class DungeonMixin:
             for nm, nd, dn in ms:
                 if name in nm or nm in name:
                     if dn >= need:
-                        self.log(f"{name} 杀够 {dn}/{need}"); return True
+                        self.log(f"{name} 杀够 {dn}/{need}")
+                        # 2026-12-14 修复拾取遗漏: 以前打够就 return, 刚打死这只怪掉在地上的
+                        # 东西还没点, 人就传送去下一只怪了 —— 这份掉落永远捡不到(收尾拾取
+                        # 只扫当前所在位置, 扫不到之前刷怪点的地面)。走之前先捡干净。
+                        self.pick_ground_drops()
+                        return True
                     break
             # 任务进度数字动了 = 真的杀到了怪, 这是最硬的进展
             progressed = bool(ms) and tuple(ms) != last_ms
@@ -3215,6 +3225,10 @@ class DungeonMixin:
                 t, href = links[-1]
                 if is_nav(t):
                     # 区间内最后一个竟然是导航按钮(页面还没刷出怪物/掉落地图), 绝不能点, 改回正常刷怪流程
+                    # 2026-12-14 修复拾取遗漏: 旧逻辑只点最后一条, 最后一条是导航时, 排在它
+                    # 前面的掉落链接从来不会被点 —— 传送走后就成了永久遗漏。先扫区间捡一轮。
+                    if self.pick_ground_drops():
+                        continue
                     self.log(f"最后链接是导航[{t}], 跳过不点, 重新定位怪物")
                     a = find_anchor(self.html, name)
                     if a:
@@ -3401,38 +3415,87 @@ class DungeonMixin:
         if self.ui and hasattr(self.ui, "set_pick"):
             self.ui.set_pick(agg)
 
+    def pick_ground_drops(self):
+        """把当前地图页『你看到...请选择』区间里的掉落物捡干净, 返回捡到的件数。
+        旧逻辑只点『最后一条链接』: 最后一条若是出口/导航, 排在它前面的掉落就永远
+        捡不到; 地上同时躺着龙城宝箱+龙城精英宝箱时也只捡得到一条。
+        这里改为扫区间内所有链接, 命中掉落特征的逐个点掉, 直到地上没有掉落为止。"""
+        picked_cnt = 0
+        for _ in range(30):
+            if self.stop_flag:
+                break
+            links = find_links(self.html, "你看到", "请选择路口")
+            if not links:
+                links = find_links(self.html, "你看到", "请选择")
+            if not links:
+                break
+            cand = None
+            for t, href in reversed(links):        # 从后往前, 优先捡最新刷出来的
+                if is_nav(t):
+                    continue
+                # 这些是功能/出口入口, 即使名字里带等级(如『103级装备商店』)也绝不能点
+                if any(f in t for f in ("商店", "仓库", "任务进度", "副本地图", "前往",
+                                         "离开", "领取", "奖励", "修装", "上一页",
+                                         "下一页", "传送", "返回游戏")):
+                    continue
+                if is_drop(t):
+                    cand = (t, href)
+                    break
+            if not cand:
+                break                              # 区间里已经没有明确掉落物了
+            t, href = cand
+            nxt = self.fetch(self._abs(href))
+            if "攻击" in nxt:
+                self.do_battle()                   # 保险: 误把残留怪当掉落点进去了, 打完继续捡
+            else:
+                self.record_pick(t)
+            picked_cnt += 1
+        return picked_cnt
+
     def pickup_before_claim(self):
         """杀完最后一只怪后的收尾拾取, 直到无怪也无掉落才停, 再领奖。
         掉落物出现在『返回游戏后到达的地图页』的『你看到...请选择路口』区间内。"""
         monster_names = {m[0] for m in parse_mission(self.html)}
         guard = 0
-        drop_picked = 0
+        drop_picked = self.pick_ground_drops()     # 先把带明确特征的掉落(宝箱/xN/等级/精魄)捡干净
         while not self.stop_flag and guard < 120:
             links = find_links(self.html, "你看到", "请选择路口")
             if not links:
                 links = find_links(self.html, "你看到", "请选择")
             if not links:
                 break
-            t, href = links[-1]
-            # 掉落物文字可能是纯名字(如『穆德拉尔之爪』)不满足 is_drop 规则, 也可能是带 xN/[ /等级 的常规掉落;
-            # 只要它不是明显导航/功能词, 就按『最后链接』点击: 掉落→拾取, 残留怪→进战斗。
-            # 注意: 不能用全页 is_drop 兜底——背包/物品/商店也带等级装备, 全页扫会把背包里的装备误当掉落。
-            if (is_drop(t)
-                    or any(name in t or t in name for name in monster_names)
-                    or not any(f in t for f
-                               in ("返回游戏", "领取", "通关奖励", "任务进度", "副本地图",
-                                    "收起", "展开", "前往", "离开", "商店", "仓库", "修装",
-                                    "物品", "背包", "装备", "仓库2", "下一页", "上一页"))):
-                self.log(f"收尾点最后[{t}]")
-                nxt = self.fetch(self._abs(href))
-                if "攻击" in nxt:
-                    self.do_battle()
-                else:
-                    self.record_pick(t)
-                    drop_picked += 1
-                guard += 1
-                continue
-            break
+            # 2026-12-14 修复拾取遗漏: 旧逻辑只看最后一条链接, 最后一条是出口/导航时,
+            # 排在它前面的纯名字掉落(如『龙城宝箱』)和残留怪就永远轮不到。改为从后往前
+            # 找第一条「明确该点」的链接(掉落特征或任务怪残留), 找不到再退回旧行为。
+            target = None
+            for t, href in reversed(links):
+                if is_nav(t):
+                    continue
+                if is_drop(t) or any(name in t or t in name for name in monster_names):
+                    target = (t, href)
+                    break
+            if target is None:
+                # 兜底维持旧行为: 最后一条不是明显功能词就点(纯名字特殊掉落)
+                t, href = links[-1]
+                if (is_drop(t)
+                        or any(name in t or t in name for name in monster_names)
+                        or not any(f in t for f
+                                   in ("返回游戏", "领取", "通关奖励", "任务进度", "副本地图",
+                                        "收起", "展开", "前往", "离开", "商店", "仓库", "修装",
+                                        "物品", "背包", "装备", "仓库2", "下一页", "上一页"))):
+                    target = (t, href)
+            if target is None:
+                break                              # 区间里全是导航/功能词, 收尾完成
+            t, href = target
+            self.log(f"收尾点击[{t}]")
+            nxt = self.fetch(self._abs(href))
+            if "攻击" in nxt:
+                self.do_battle()
+            else:
+                self.record_pick(t)
+                drop_picked += 1
+            guard += 1
+            continue
         if drop_picked == 0 and not self.stop_flag:
             self.log("无掉落 地上没有掉落物")
 
