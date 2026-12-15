@@ -38,10 +38,29 @@ import functools
 from datetime import datetime
 
 # 版本号(唯一出处): 窗口标题/顶栏/弹窗都引用它, 每次改版只改这里一个数字
-APP_VER = "2.4"
+#
+# 【版本规则 — 以后每次改代码/文件都必须照做】
+#   1. 功能/逻辑改动  -> APP_VER 的次版本 +0.1 (2.5 -> 2.6)
+#      只是注释/文案  -> APP_BUILD 日期更新即可, APP_VER 不动
+#   2. CHANGELOG 最上面加一条【vX.Y】YYYY-MM-DD, 写清楚改了什么、为什么
+#   3. 改动的代码块注释里标上 [vX.Y], 便于日后按版本回溯
+#   4. 改动前先备份: 简易挂机2.0.pyw.bak_YYYYMMDD
+APP_VER = "2.5"
+APP_BUILD = "2026-12-13"        # 本次改动的日期(同一天多次改动只改这一处)
 
-# 更新日志(唯一出处): 点界面左上角品牌区「v2.4 · 挂机+副本」弹出。每次改版在最上面加一条。
+# 更新日志(唯一出处): 点界面左上角品牌区「v2.5 · 挂机+副本」弹出。每次改版在最上面加一条。
 CHANGELOG = """\
+【v2.5】2026-12-13
+· 适配游戏改版「每只怪独立」：以前遇怪URL 可以反复点同一只怪，现在每只怪独立，
+  打完那一只后原 URL 只会回「【战斗提醒】野怪不存在或已消失！」。
+  主循环现在会自动点『返回游戏』回花场、再点怪物名字进入下一只战斗
+  (改版前这段会一路当「非战斗页」空转，就是「一直卡在找不到怪」的原因)。
+· 花场页(有「你看到…请选择路口」但没有『攻击』)同样自动点怪开打 ——
+  所以遇怪URL 可以直接填「花场页」那条，每只怪少两次请求，更不容易被判防刷。
+· 新增 MONSTER_SKIP_WORDS：花场区间里的路口/导航(养牛场/花场/城内地图/返回…)不会被当成怪点。
+· 新增 GameBot._resume_by_clicking_monster()：上面两条恢复路径的实现。
+· 新增 APP_BUILD 常量 + 版本规则注释。
+
 【v2.4】2026-10-10
 · 新增页面采集(直达研究)：设置菜单勾选「页面采集(直达研究)」后，各号请求到的每个游戏页面
   自动存档到「数据\页面采集\」(按参数去重)，供分析游戏直达URL的参数规律
@@ -262,6 +281,11 @@ FARM_TAIL = (
     "南：花场",
 )
 SELL_ROUTE = SELL_HEAD + FARM_TAIL
+
+# [v2.5] 2026-12-13: 花场页「你看到 … 请选择路口」区间里, 这些是路口/导航, 不是要打的怪。
+# 点怪进战斗时按这个名单排除(与 UrlDiscover._grab_monster 的排除词保持一致)。
+MONSTER_SKIP_WORDS = ("养牛场", "花场", "返回", "物品", "状态", "帮助",
+                      "查看", "耳语", "城内地图", "登录", "传送", "离开")
 
 # 修装URL一打开就自动修好，页面实测文字是「一键修理成功,共消耗648铜贝。」；
 # 装备没损耗时是「暂无可修理的装备！」（这页只有「返回」，而且是 javascript 链接）。
@@ -7215,6 +7239,14 @@ class GameBot(DungeonMixin, QThread):
                 self.nap(self.retry_gap)
                 continue
             elif hit == 0:
+                # ---- [v2.5] 2026-12-13 游戏改版: 每只怪独立, 打完那只就消失 ----
+                # 遇怪URL 里的 cmd 只绑定「那一只怪」, 怪死了再请求只会回
+                # 「【战斗提醒】野怪不存在或已消失！」; 人停在花场页时同样是
+                # 「你看到…请选择路口」但没有攻击按钮。
+                # 这两种情况都只能「回花场 + 点怪名进战斗」, 否则就是无限非战斗页空转。
+                if self._resume_by_clicking_monster(page):
+                    self.nap(self.round_gap)
+                    continue
                 # 当前没有正在打的怪（防刷/地图/提示页）→ 暂停请求立即生效
                 if self.pausing and not self.finish_pause():
                     break
@@ -7340,6 +7372,50 @@ class GameBot(DungeonMixin, QThread):
                                    maxhit_note(hit, self.max_hits, page))
                 self.sig_action.emit(self.name, "等待下一轮")
                 self.nap(self.round_gap)
+
+    def _resume_by_clicking_monster(self, page):
+        """[v2.5] 2026-12-13 改版后: 每只怪独立, 打完就消失, 必须重新点怪名才进战斗。
+
+        当前页没有『攻击』按钮时, 这里负责两条恢复路径:
+          1) 页面是「【战斗提醒】野怪不存在或已消失！」-> 点『返回游戏』回挂机点;
+          2) 页面是花场页(有「你看到 … 请选择路口」) -> 抓第一只怪点进去。
+        点到怪就返回 True(调用方 continue, 下一轮重新拿页面开打);
+        没点到返回 False, 交回原来的「非战斗页」兜底逻辑。"""
+        p = page or ""
+        t = page_text(p)
+
+        # ---- 1) 旧怪已消失: 先点『返回游戏』把页面带回挂机点 ----
+        if ("野怪不存在" in t) or ("已消失" in t):
+            a = find_anchor(p, "返回游戏")
+            if a:
+                self.log("遇怪URL 指向的那只怪已消失(改版后每只怪独立), 点『返回游戏』回挂机点")
+                self.sig_action.emit(self.name, "怪已消失, 回挂机点")
+                p = self.get(self._abs(a[1])) or ""
+            else:
+                a = find_anchor(p, "返回")
+                if a:
+                    p = self.get(self._abs(a[1])) or ""
+            t = page_text(p)
+
+        # ---- 2) 花场页: 点「你看到 … 请选择路口」区间里第一只怪 ----
+        if ("你看到" in t) and ("请选择" in t):
+            links = find_links(p, "你看到", "请选择路口") or find_links(p, "你看到", "请选择")
+            for _tx, _hr in links:
+                _n = norm_text(_tx)
+                if not _n or is_dead_href(_hr):
+                    continue
+                if any(k in _n for k in MONSTER_SKIP_WORDS):
+                    continue
+                if not self.running:
+                    return False
+                self.log("花场页上没有正在打的怪, 点「%s」进入战斗" % _n)
+                self.sig_action.emit(self.name, "点怪「%s」" % _n)
+                self.nonbattle = 0
+                np = self.get(self._abs(_hr))
+                if np is not None:
+                    self.html = np
+                return True
+        return False
 
     def _calibrate_position(self):
         """启动时主动校准位置: 探一次遇怪URL, 判断人到底在不在挂机点(花场)。
