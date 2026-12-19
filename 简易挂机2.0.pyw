@@ -45,11 +45,31 @@ from datetime import datetime
 #   2. CHANGELOG 最上面加一条【vX.Y】YYYY-MM-DD, 写清楚改了什么、为什么
 #   3. 改动的代码块注释里标上 [vX.Y], 便于日后按版本回溯
 #   4. 改动前先备份: 简易挂机2.0.pyw.bak_YYYYMMDD
-APP_VER = "2.8"
-APP_BUILD = "2026-12-18"        # 本次改动的日期(同一天多次改动只改这一处)
+APP_VER = "2.9"
+APP_BUILD = "2026-12-19"        # 本次改动的日期(同一天多次改动只改这一处)
 
-# 更新日志(唯一出处): 点界面左上角品牌区「v2.8 · 挂机+副本」弹出。每次改版在最上面加一条。
+# 版本规则: 功能/逻辑改动次版本+0.1, 同一版本内的小调整只改 APP_BUILD 日期和 CHANGELOG,
+# 不升大版本号(后续依次 2.10 / 2.11 ...)。
+# 更新日志(唯一出处): 点界面左上角品牌区「v2.9 · 挂机+副本」弹出。每次改版在最上面加一条。
 CHANGELOG = """\
+【v2.9】2026-12-19
+· 新增「副本战斗用万能药」(参考简易低级副本1.0的实现思路, 只搬这一个功能)。
+  【背景】万能药和神圣药水都解负面状态, 但对象不同: 神圣药水解「怪的」debuff(致残/替身/坚甲...),
+  万能药解「你状态」里玩家自己的 诅咒/虚弱/制裁。
+  【使用条件】副本战斗页「你状态:(...)」出现 诅咒5~10 / 虚弱5~10 / 制裁5~10 才点一次『万能药』,
+  其他状态(沮丧/缓慢/一二层的诅咒虚弱)一律忽略; 同一状态每出现一次点一次, 怪没死下一轮重判。
+  【范围】只在打副本时生效(do_battle 按 dg_phase/in_dungeon 闸门, 海底 ud_do_battle 本来就只在
+  副本里跑); 挂机时无论人物出现什么状态都不用万能药 —— 挂机怪(如毒蜂)伤害小, 别浪费药。
+  【补给】进本前补给新增第⑤步: 万能药补到「把万能药补到」(新副本参数, 默认300, 在
+  「进本前神圣药水补到」下面); 背包读数量把万能药一并统计, 没摆上药品栏按0算照样去买;
+  万能药在物品栏哪个格子无所谓, 按页面链接现找现点。
+· 同日微调: 万能药补给按城市区别对待 —— 泉州商店只有体力宝/神圣药水、不卖万能药,
+  扬州/玛雅潘才卖。
+  【行为】进本前补给不再在泉州(传送前/海底出航前)尝试买万能药 —— 省掉白跑商店和「没有出售」
+  日志; 迷失森林这类圣乔治系副本消耗不了多少, 先用背包存货, 用完也带着debuff继续打(怪很弱)。
+  只有传送到扬州/玛雅潘这类有卖的城市, 才在进本前把万能药补到配置数量。
+  【实现】ensure_supplies 加 want_wanyao 开关 + 城市白名单 WANYAO_SHOP_CITIES; 副本战斗用
+  万能药的规则不变(你状态 诅咒5~10/虚弱5~10/制裁5~10 才点, 挂机永远不用)。
 【v2.8】2026-12-18
 · 修复「打副本时间设了没用」——设成20:00，凌晨一启动却把当天副本全打了一遍。
   【现象】12-18 00:05 全部启动后四个号立刻进副本开打，日志：「启动检查: 今天还有8个副本没打完…
@@ -1374,6 +1394,11 @@ def ud_parse_drops(page):
 # 到了当地买不到(用户实测: 圣乔治没有体力宝卖; 泉州/扬州/玛雅潘都有)。
 NO_TILI_SHOP_CITIES = ("圣乔治",)
 
+# [v2.9] 有万能药卖、且要进本前补满的城市(用户实测: 泉州商店只有体力宝/神圣药水, 不卖万能药;
+# 扬州/玛雅潘卖)。传送前补给(人在泉州)、海底出航前补给(也在泉州)都不买万能药 —— 迷失森林
+# 这类圣乔治系副本消耗不了多少, 先用背包存货, 没有就带着debuff继续打(怪很弱, 无妨)。
+WANYAO_SHOP_CITIES = ("扬州", "玛雅潘")
+
 # 副本相关的参数模板(新建账号时拿它当起始值; 每个账号实际用的是自己那份 dgc)
 DG_DEFAULTS = {
     "low_hp": 30000,          # 回血线: 血量低于它就延时等回血(0=不看)
@@ -1384,6 +1409,7 @@ DG_DEFAULTS = {
     "buy_tilibao": 22,        # 进本前补给: 体力宝目标数(0=不做补给检查)
     "supply_tili": 25,        # 进本前体力宝目标(补到这么多)
     "supply_holy": 1000,      # 进本前神圣药水目标
+    "supply_wanyao": 300,     # 进本前万能药目标(0=不补; 只在扬州/玛雅潘这类有卖的城市补)
     "max_cycles": 3000,       # 一个副本最多刷多少轮
     "max_per_monster": 2000,  # 单只怪最多打多少次
     "frag_need": 30,          # 海底副本: 每种试炼碎片刷到多少个(修复守护圣柱用)
@@ -1625,6 +1651,30 @@ def bad_debuff(page):
         if m in (page or ""):
             return m
     return None
+
+
+# ---- 万能药(只在打副本时用; 与神圣药水解的负面状态不同) ----
+# 神圣药水解的是「怪的」debuff(致残/替身/坚甲...); 万能药解的是「你状态」里玩家自己的
+# 诅咒/虚弱/制裁。使用条件(用户口径): 战斗页「你状态:(...)」出现 诅咒5~10 / 虚弱5~10 /
+# 制裁5~10 才点一次『万能药』, 其他状态(沮丧/缓慢/一层诅咒之类)一律忽略。
+# 挂机时无论人物出现什么状态都不用万能药(毒蜂这类挂机怪伤害小, 别浪费药)。
+# 万能药在物品栏哪个格子无所谓 —— 和神圣药水一样, 按当前页面上『万能药』链接现找现点。
+WANYAO_MARKS = tuple("%s%d" % (w, lv)
+                     for w in ("诅咒", "虚弱", "制裁")
+                     for lv in range(5, 11))
+WANYAO_NAME = "万能药"
+
+
+def my_bad_status(page):
+    """只在「你状态:(...)」这一段里找负面状态。命中名单返回状态名(如『诅咒5』), 否则 ''。
+    注意是玩家自己的状态(不是怪的): 副本里的这些负面状态由万能药解除。"""
+    txt = page_text(page)
+    m = re.search(r"你状态\s*[:：][^（(]{0,10}[（(]([^)）]*)[)）]", txt)
+    seg = m.group(1) if m else ""
+    for mark in WANYAO_MARKS:
+        if mark in seg:
+            return mark
+    return ""
 
 
 def find_anchor(page, *keys, mode="any"):
@@ -2619,7 +2669,9 @@ class DungeonMixin:
                 self.log("本页读不到所在城市(可能停在广播电视页), 按需传送; 页面预览: " + page_text(self.html)[:80])
             # 目标城市买不到体力宝(圣乔治) → 趁还在本城(泉州/上一站)先把打本前补给做完再传送
             if city in NO_TILI_SHOP_CITIES and getattr(self, "_supplied_dg", None) != dg["id"]:
-                self.ensure_supplies()
+                # [v2.9] 此刻人在泉州(商店不卖万能药) → 不补万能药。迷失森林这类圣乔治系副本
+                # 消耗不了多少, 先用背包剩下的, 就算用完也带着debuff继续打(怪很弱, 无妨)。
+                self.ensure_supplies(want_wanyao=False)
                 self._supplied_dg = dg["id"]
                 # 补给完停在城内地图, 传送要从码头起步, 先回码头页
                 if self.dock_city() is None:
@@ -2668,7 +2720,9 @@ class DungeonMixin:
         # 打本前补给(所有副本): 先把体力宝池补到「无法补充」, 再确认背包体力宝≥25(不够去当地商店买)。
         # 同一个副本只做一次(修装失败重走入口路线时会再进这里, 不重复翻背包)。
         if getattr(self, "_supplied_dg", None) != dg["id"]:
-            self.ensure_supplies()
+            # [v2.9] 传送后已到副本所在城市: 只有扬州/玛雅潘这类有卖万能药的城市才补到目标数;
+            # 圣乔治系(迷失森林)在传送前泉州那次已补过体力宝/神圣药水, 这里也不再买万能药。
+            self.ensure_supplies(want_wanyao=(city in WANYAO_SHOP_CITIES))
             self._supplied_dg = dg["id"]
             # 补给要逛『码头→物品→药品→商店→商人』, 受伤时这些导航全被顶成受伤页 → 补完再判一次。
             if self.bail_if_injured():
@@ -3360,6 +3414,24 @@ class DungeonMixin:
                     self.log("怪状态: %s, 使用神圣药水清除debuff" % bad)
                     self.fetch(self._abs(holy[1]), "使用神圣药水")
                     last_atk = False   # 上次操作变成用药水了, 下次必须重新点一次攻击
+            # [万能药] 只在打副本时用(dg_phase/in_dungeon 任一为真才判): 「你状态:(...)」
+            # 出现 诅咒5~10/虚弱5~10/制裁5~10 才点一次『万能药』, 其他状态忽略。
+            # 挂机时无论人物出现什么状态都不用万能药(毒蜂这类挂机怪伤害小, 别浪费药)。
+            # 万能药在物品栏哪个格子无所谓 —— 按当前页面上『万能药』链接现找现点。
+            if getattr(self, "dg_phase", False) or getattr(self, "in_dungeon", False):
+                badw = my_bad_status(self.html)
+                if badw:
+                    med = find_anchor(self.html, WANYAO_NAME)
+                    if med:
+                        self.log("你状态: %s, 使用万能药解除负面状态" % badw)
+                        self.fetch(self._abs(med[1]), "使用万能药")
+                        last_atk = False   # 上次操作变成用药水了, 下次必须重新点一次攻击
+                        # 用完药如果没回到战斗页, 点『返回游戏/返回』回去再继续攻击
+                        if (not find_exact_anchor(self.html, "攻击")
+                                and "你战胜了" not in (self.html or "")):
+                            ra = find_anchor(self.html, "返回游戏") or find_exact_anchor(self.html, "返回")
+                            if ra:
+                                self.fetch(self._abs(ra[1]), "用药后返回")
             atk = find_exact_anchor(self.html, "攻击")
             if not atk:
                 # 页面上没有『攻击』按钮要分情况:
@@ -3680,8 +3752,8 @@ class DungeonMixin:
             self.dg_click("返回", a[1], "返回"); self.log("修装完成,已点返回"); return
         self.log("修装完成,但无法回到副本门口")
 
-    # ---- 进本前补给检查: 读背包并补齐 体力宝(>=25) / 神圣药水(>=1000) ----
-    def read_bag_quantities(self, names=("体力宝", "神圣药水")):
+    # ---- 进本前补给检查: 读背包并补齐 体力宝(>=25) / 神圣药水(>=1000) / 万能药(>=300, 限有卖的城市) ----
+    def read_bag_quantities(self, names=("体力宝", "神圣药水", "万能药")):
         """点 物品->药品, 遍历药品栏所有页面, 统计指定物品的持有数量。
         读完自动退回入口页(码头/城内地图), 避免停在背包装断后续导航。
         返回 {物品名: 数量或None}; 未进入背包或读不到返回 {}。"""
@@ -3762,24 +3834,30 @@ class DungeonMixin:
                 if self.dg_click(k, None, k):
                     break
 
-    def ensure_supplies(self):
+    def ensure_supplies(self, want_wanyao=True):
         """打本前补给(所有副本, 不再只在玛雅潘): 到本副本所在城市后,
         ① 背包体力宝不足 supply_tili(默认25)先买够(补池子要消耗背包, 得先有货);
         ② 开封/补充把体力宝池补到「无法补充」为止(回血靠它, 补满才不会进本后被打死);
         ③ 补池子消耗掉多少就再买回多少, 最终 = 池子满 + 背包25;
-        ④ 神圣药水补到 supply_holy(默认1000)。
+        ④ 神圣药水补到 supply_holy(默认1000);
+        ⑤ 万能药补到 supply_wanyao(默认300; 只在副本战斗时用)—— 仅当 want_wanyao=True,
+           且调用方确认当前城市有卖(扬州/玛雅潘); 泉州传送前补给、海底出航前补给都传 False,
+           因为泉州商店不卖万能药, 白跑一趟商店还会刷「没有出售」日志。
         圣乔治/扬州等城市若没有『商店→商人』链路, 只补池子、跳过购买, 不影响打本。
         收尾一律回城内地图(回副本门口交给外层 goto_dungeon 继续)。"""
         if not int(self.cfg.get("buy_tilibao", 25) or 0):
             self.log("已关闭打本前补给(buy_tilibao=0)"); return
         t_target = int(self.cfg.get("supply_tili", 25) or 0)
         h_target = int(self.cfg.get("supply_holy", 1000) or 0)
+        w_target = int(self.cfg.get("supply_wanyao", 300) or 0)
         q = self.read_bag_quantities()
-        tili, holy = q.get("体力宝"), q.get("神圣药水")
-        self.log("打本前补给: 背包 体力宝=%s 神圣药水=%s"
-                 % (tili if tili is not None else "未读到", holy if holy is not None else "未读到"))
-        if tili is None and holy is None:
-            self.log("两项数量都未读到, 跳过补给(请确认物品-药品栏格式)"); return
+        tili, holy, wanyao = q.get("体力宝"), q.get("神圣药水"), q.get("万能药")
+        self.log("打本前补给: 背包 体力宝=%s 神圣药水=%s 万能药=%s"
+                 % (tili if tili is not None else "未读到",
+                    holy if holy is not None else "未读到",
+                    wanyao if wanyao is not None else "未读到"))
+        if tili is None and holy is None and wanyao is None:
+            self.log("数量都未读到, 跳过补给(请确认物品-药品栏格式)"); return
 
         def buy_trip(item, count, stop_on_limit):
             """去商店买一次, 买完回城内地图; 到不了商店返回 False(只补池子、不买)。"""
@@ -3800,6 +3878,14 @@ class DungeonMixin:
         if holy is not None and h_target > 0 and holy < h_target:
             self.log("神圣药水x%d < 目标%d → 买够" % (holy, h_target))
             buy_trip("神圣药水", h_target - holy, False)
+        if want_wanyao and w_target > 0 and (wanyao or 0) < w_target:
+            # 万能药没摆上药品栏(消耗光)时读出来是 None → 按 0 算照样去买(同体力宝的处理)。
+            # 只有 want_wanyao=True(确认当前城市有卖)才走到这里; 泉州/圣乔治传 False 直接跳过。
+            self.log("万能药x%s < 目标%d → 买够"
+                     % (wanyao if wanyao is not None else "未读到(按0算)", w_target))
+            buy_trip("万能药", w_target - (wanyao or 0), False)
+        elif not want_wanyao:
+            self.log("本城不卖万能药(如泉州), 跳过补给, 用背包存货")
         # 补池子: 开封/补充到「无法补充」为止, 会消耗背包里的体力宝
         self.log("打本前补给: 开封/补充, 把体力宝池补到无法补充")
         self.drink_tilibao()
@@ -5267,6 +5353,15 @@ class DungeonMixin:
                     self.ud_click_text("神圣药水")
                 else:
                     self.log(f"怪状态[{bad}], 但本页没有[神圣药水]可用")
+            # [万能药] 海底也是副本, 同样只在这里用: 「你状态:(...)」出现
+            # 诅咒5~10/虚弱5~10/制裁5~10 才点一次『万能药』, 其他状态忽略。
+            badw = my_bad_status(self.html)
+            if badw:
+                if find_anchor(self.html or "", WANYAO_NAME):
+                    self.log(f"你状态[{badw}] → 使用万能药解除")
+                    self.ud_click_text(WANYAO_NAME)
+                else:
+                    self.log(f"你状态[{badw}], 但本页没有[万能药]可用")
             atk = find_exact_anchor(self.html or "", "攻击")
             if not atk:
                 if "你战胜了" in page_text(self.html):
@@ -6223,7 +6318,8 @@ class DungeonMixin:
             # 就趁在岸上先解掉 —— 别等出航掉血才发现, 海上处理要多跑一趟返航威尼斯。
             # 页面没有坏血病文案时这是纯文本判断, 零成本。
             self.ud_handle_scurvy()
-            self.ensure_supplies()
+            # [v2.9] 海底补给发生在出航前(人在泉州), 泉州商店不卖万能药 → 不补, 用背包存货。
+            self.ensure_supplies(want_wanyao=False)
             self.log("--- 打本前修装 ---")
             self.repair()
             # 进海底前确认队伍: 打完前面几个副本后队伍可能已经散了, 海底全程吃不到20%攻防加成。
@@ -10644,6 +10740,7 @@ class MainWindow(QMainWindow):
             ("buy_tilibao", "进本前体力宝目标（0=不做补给检查）", 0, 100000, 1, ""),
             ("supply_tili", "进本前体力宝补到", 0, 100000, 1, ""),
             ("supply_holy", "进本前神圣药水补到", 0, 100000, 100, ""),
+            ("supply_wanyao", "把万能药补到", 0, 100000, 10, ""),
             ("max_cycles", "一个副本最多刷几轮", 1, 100000, 100, ""),
             ("max_per_monster", "单只怪最多打几次（0=不限）", 0, 100000, 100, ""),
             ("frag_need", "海底·碎片目标（每种刷到几个）", 1, 9999, 5, ""),
