@@ -45,11 +45,24 @@ from datetime import datetime
 #   2. CHANGELOG 最上面加一条【vX.Y】YYYY-MM-DD, 写清楚改了什么、为什么
 #   3. 改动的代码块注释里标上 [vX.Y], 便于日后按版本回溯
 #   4. 改动前先备份: 简易挂机2.0.pyw.bak_YYYYMMDD
-APP_VER = "2.7"
-APP_BUILD = "2026-12-17"        # 本次改动的日期(同一天多次改动只改这一处)
+APP_VER = "2.8"
+APP_BUILD = "2026-12-18"        # 本次改动的日期(同一天多次改动只改这一处)
 
-# 更新日志(唯一出处): 点界面左上角品牌区「v2.7 · 挂机+副本」弹出。每次改版在最上面加一条。
+# 更新日志(唯一出处): 点界面左上角品牌区「v2.8 · 挂机+副本」弹出。每次改版在最上面加一条。
 CHANGELOG = """\
+【v2.8】2026-12-18
+· 修复「打副本时间设了没用」——设成20:00，凌晨一启动却把当天副本全打了一遍。
+  【现象】12-18 00:05 全部启动后四个号立刻进副本开打，日志：「启动检查: 今天还有8个副本没打完…
+  直接进入打副本流程」，而界面「打副本时间」明明是 20:00。
+  【原因】已打记录按天过滤, 跨天后今天(12-18)的记录几乎为空 → dg_unfinished() 判「今天8个都没打完」
+  → 启动检查直接置 want_dungeon_now=True; 而 dungeon_due() 里这个标志排在时间判断之前,
+  于是 20:00 的时间闸门被整个绕过。改设置时「刚勾上打副本马上安排一轮」、挂机受伤治完补打
+  也都走同一条绕过路径。
+  【修复】把打本时间闸门提到 dungeon_due() 最前面: 没到 dungeon_at 一律先挂机, want_dungeon_now、
+  今日重试都不能再绕过。唯一例外: 人此刻物理上就在副本里(启动检查/非战斗页探到) → 设
+  force_dungeon 放行, 免得把人扔在副本里卡死; 进打本流程即清除。
+  【范围】dungeon_due 加硬闸门 + 新增 force_dungeon 标志(3处置位/清除) + 版本号 2.7→2.8。
+
 【v2.7】2026-12-17
 · 修复海底探险副本偶发「碎片没刷够就退出」——冬天号 2026-12-17 幻金矿石碎片x0 仍领奖退本。
   【现象】冬天通关时储备 幻金矿石碎片x0/圣柱修复碎片x30，幻金不足30就结束了副本。
@@ -3829,6 +3842,7 @@ class DungeonMixin:
         self.in_dungeon = False
         self.dg_phase = False           # True = 正处于「打副本」阶段(界面据此显示副本数据, 与暂停无关)
         self.entered_in_dungeon = False   # True = 这一轮不用走导航/修装/进本, 人本来就在副本里
+        self.force_dungeon = False      # [v2.8] True = 人此刻物理上就在副本里, 必须打完(绕过打本时间闸门)
         self.dg = None
         self._place_key = None          # place() 缓存键(current_url + 页面长度)
         self._place_val = ""            # place() 缓存值(账号列表显示「在哪里」)
@@ -3931,12 +3945,21 @@ class DungeonMixin:
     def dungeon_due(self):
         """现在该不该去打副本。
         - 没勾「打副本」或一个副本都没选 → 不打
+        - [v2.8] 打本时间闸门是硬条件, 放在最前面: 没到 dungeon_at 一律先挂机。
+          want_dungeon_now(启动补打/刚勾选/治完补打)和今日重试都不能绕过它 —— 以前它排在
+          时间判断之前, 导致设了 20:00 却在凌晨启动就把当天副本全打了。
+          唯一例外 force_dungeon: 人此刻物理上就在副本里, 不打完会把人卡在副本, 放行。
         - 今天这一轮还没跑过 → 到点(默认 00:00)就打
         - 今天跑过了 → 只要还有勾选的副本没打通, 就接着重试(间隔 10 分钟, 最多 3 次);
-          全打通了、或重试次数用完 → 不打
-        - 打本时间还没到 → 不打
-        所以启动时今天还没打完就会去打本, 打完回挂机点继续, 第二天 0 点又自动打。"""
+          全打通了、或重试次数用完 → 不打"""
         if not self.dungeon_on or not self.dungeons:
+            return False
+        # [v2.8] 打本时间硬闸门: 没到点一律不打(force_dungeon=人已在副本里, 唯一放行例外)。
+        if self.now_hm() < self.dungeon_at and not self.force_dungeon:
+            hm = self.now_hm()
+            if hm != self._last_due_log:
+                self._last_due_log = hm
+                self.log("今天还没到打本时间(%s), 先挂机" % self.dungeon_at)
             return False
         if self.want_dungeon_now:
             return True
@@ -3964,12 +3987,7 @@ class DungeonMixin:
                                    every=120)
                 return False
             return True
-        if self.now_hm() < self.dungeon_at:
-            hm = self.now_hm()
-            if hm != self._last_due_log:
-                self._last_due_log = hm
-                self.log("今天还没到打本时间(%s), 先挂机" % self.dungeon_at)
-            return False
+        # [v2.8] 原来的时间判断已挪到函数开头当硬闸门, 这里不用再判一次。
         return True
 
     def dg_stat_text(self):
@@ -4650,6 +4668,7 @@ class DungeonMixin:
         """打本阶段: 收尾当前战斗 → 依次打勾选的副本 → 回挂机点 → 自动组队。
         返回 False 表示线程已被停止。"""
         self.want_dungeon_now = False
+        self.force_dungeon = False   # [v2.8] 已正式进入打本流程, 清掉「人已在副本里」的临时放行
         self.dg_retry_at = 0
         self.dg_tries += 1
         dg_state_set(self.name, tries=self.dg_tries)
@@ -7219,6 +7238,7 @@ class GameBot(DungeonMixin, QThread):
             if nm:
                 self.log("启动检查: 角色当前已在《%s》副本内, 直接进入打副本流程" % nm)
                 self.want_dungeon_now = True
+                self.force_dungeon = True   # [v2.8] 人已在副本里, 不受打本时间限制, 必须接着打完
             else:
                 # 今天还有没打通的副本(上一轮中途失败/被停掉) → 重启后接着打, 不等第二天。
                 # 这里直接置 want_dungeon_now, 是为了绕开「今天已重试满3次」的上限: 用户手动
@@ -7442,6 +7462,7 @@ class GameBot(DungeonMixin, QThread):
                     if self.dungeon_on and self.dungeons and self.probe_inside_dungeon(page):
                         self.log("角色还在副本里, 转去打副本")
                         self.want_dungeon_now = True
+                        self.force_dungeon = True   # [v2.8] 人已在副本里, 不受打本时间限制
                         self.nonbattle = 0
                         self.nap(self.retry_gap)
                         continue
@@ -10226,11 +10247,13 @@ class MainWindow(QMainWindow):
             bot.dungeon_at = cfg["dungeon_at"]
             bot.dungeons = list(cfg.get("sel", []))
             if bot.dungeon_on and bot.dungeons and not bot.want_dungeon_now:
-                # 刚勾上「打副本」而今天还没打过 → 让它马上排一轮(不用等0点)
+                # 刚勾上「打副本」而今天还没打过 → 排队等打本时间到就打(不用等第二天)
+                # [v2.8] 不再说「马上安排」: want_dungeon_now 会被 dungeon_due 的时间闸门挡住,
+                # 没到 dungeon_at 就先挂机, 文案按实际行为写, 免得用户以为设的时间失效了。
                 # getattr 兜底: 挂机线程可能还没跑到 dg_init_state(), 此时 dg_run_date 尚不存在
                 if not getattr(bot, "dg_run_date", "") or getattr(bot, "dg_run_date", "") != bot.dg_today():
                     bot.want_dungeon_now = True
-                    bot.log("已勾选「打副本」, 马上安排一轮")
+                    bot.log("已勾选「打副本」, 到打本时间(%s)就安排一轮" % bot.dungeon_at)
         self.render_sub()
         self.render_sel_btn()
 
