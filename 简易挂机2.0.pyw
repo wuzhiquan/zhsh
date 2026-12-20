@@ -45,13 +45,33 @@ from datetime import datetime
 #   2. CHANGELOG 最上面加一条【vX.Y】YYYY-MM-DD, 写清楚改了什么、为什么
 #   3. 改动的代码块注释里标上 [vX.Y], 便于日后按版本回溯
 #   4. 改动前先备份: 简易挂机2.0.pyw.bak_YYYYMMDD
-APP_VER = "2.11"
+APP_VER = "2.12"
 APP_BUILD = "2026-12-20"        # 本次改动的日期(同一天多次改动只改这一处)
 
 # 版本规则: 功能/逻辑改动次版本+0.1, 同一版本内的小调整只改 APP_BUILD 日期和 CHANGELOG,
 # 不升大版本号(后续依次 2.10 / 2.11 ...)。
-# 更新日志(唯一出处): 点界面左上角品牌区「v2.11 · 挂机+副本」弹出。每次改版在最上面加一条。
+# 更新日志(唯一出处): 点界面左上角品牌区「v2.12 · 挂机+副本」弹出。每次改版在最上面加一条。
 CHANGELOG = """\
+【v2.12】2026-12-20
+· 运行参数栏（「自动组队」后面）新增「暂停挂机时间」「恢复挂机时间」两个输入框（HH:mm）。
+  【用途】勾了「挂机打怪」时，到暂停点停止挂机刷怪——这个窗口留给你上手机操作账号；
+  到恢复点自动接着挂机，不用回电脑手动暂停。取消勾「挂机打怪」时这两个框自动隐藏。
+  【校验】失焦校验，不合法就清空并弹出提示：
+  - 恢复必须大于暂停（否则清空恢复框）；
+  - [暂停, 恢复+30分钟] 与 [打本时间, 打本时间+2小时] 有交集即非法 —— 打本时间起2小时
+    预留给打本（正常打本约1小时，2小时冗余充足，暂停可以正好设在打本+2小时的整点），
+    恢复时间加30分钟缓冲是为了避免恢复时刚好贴着打本开始；
+  - 悬浮「暂停挂机时间」有提示：暂停时间需要在打本时间2小时之后；
+  - 跨天兜底：打本时间≥22:00 时（加2小时超出当天），副本按0点整点重置，次日 00:00-02:00
+    也视为打本时段，即保护窗=打本时间至次日02:00 —— 恢复需在打本前半小时及以前，
+    或暂停在次日02:00之后（极端配置，正常打本时间不会设这么晚）。
+  【实现】时段只在挂机打怪分支生效（打本/押镖/委任调度不受影响），运行中的账号改了
+  立即生效；配置按账号存在 简易挂机配置.json（pause_at/resume_at），老配置自动补空。
+  版本号 2.11→2.12。
+· 同日微调：恢复挂机时间悬浮提示改为「恢复挂机时间需大于暂停挂机时间，且不能在打本时间前30分钟」；
+  确认只有暂停/恢复两个时间都设置了才生效，只设一方不生效（运行时 pause_window_now
+  遇到任一为空就直接返回 False，失焦校验也会拒掉「暂停为空只填恢复」）。
+
 【v2.11】2026-12-20
 · 设置菜单（运行参数下面）新增「清空今日副本已打记录」，参考「简易低级副本1.0」。
   【用途】自检：手动清掉当前账号今天的已打记录，重启后（或运行中到打本时间）
@@ -187,7 +207,7 @@ try:
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
         QLabel, QPushButton, QLineEdit, QSpinBox, QMessageBox,
         QFrame, QScrollArea, QLayout, QSizePolicy, QTextEdit, QPlainTextEdit,
-        QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QTimeEdit,
+        QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QTimeEdit, QToolTip,
         QProgressBar, QGraphicsDropShadowEffect, QMenu, QButtonGroup)
     from PyQt5.QtCore import Qt, QThread, QSize, QRect, QPoint, QTime, QTimer, QEventLoop, pyqtSignal
     from PyQt5.QtGui import (QImage, QPainter, QPolygon, QColor, QPen,
@@ -1444,6 +1464,8 @@ ROLE_DG_DEFAULTS = {
     "commission_on": False,                             # 勾「委任刷分」: 到点自动去军团委任战场刷积分
     "team_auto": True,                                  # 打完副本回挂机点后自动组队
     "dungeon_at": "00:00",                              # 每天几点打副本(默认0点 = 跨天就打)
+    "pause_at": "",                                     # 暂停挂机时间(HH:mm, 空=不启用; 勾了「挂机打怪」才生效)
+    "resume_at": "",                                    # 恢复挂机时间(HH:mm, 空=不启用; 必须晚于暂停挂机时间)
     "sel": [d["id"] for d in DUNGEONS],                 # 这个号要打哪些副本
 }
 
@@ -6590,7 +6612,8 @@ class GameBot(DungeonMixin, QThread):
     def __init__(self, name, url, gap_ms=50,
                  repair_url="", sell_every=0, sell_url="",
                  farm_on=True, dungeon_on=False, dungeons=None,
-                 dungeon_at="00:00", team_auto=True, dgcfg=None, escort_on=False, commission_on=False):
+                 dungeon_at="00:00", team_auto=True, dgcfg=None, escort_on=False, commission_on=False,
+                 pause_at="", resume_at=""):
         super().__init__()
         self.name = name
         self.url = url
@@ -6635,6 +6658,10 @@ class GameBot(DungeonMixin, QThread):
         self.dg_pos = 0           # 本轮正在打第几个副本(1起) —— 界面「副本进度」用
         self.dg_total = 0         # 本轮共几个(0=没在打本轮, 界面退回按今日已打记录算)
         self.dungeon_at = dungeon_at or "00:00"
+        # [v2.11] 暂停挂机时段(HH:mm, 空=不启用): 到暂停点停挂机、到恢复点接着挂,
+        # 只影响挂机打怪(暂停时间被校验在打本时间2小时之外, 不会撞上打本)。
+        self.pause_at = (pause_at or "").strip()
+        self.resume_at = (resume_at or "").strip()
         self.team_auto = bool(team_auto)
         self.cfg = dgcfg if isinstance(dgcfg, dict) else dict(DG_DEFAULTS)
         # ---- 押镖(和副本一样, 每个账号一份开关) ----
@@ -6757,6 +6784,16 @@ class GameBot(DungeonMixin, QThread):
         end = time.time() + sec
         while self.running and time.time() < end:
             time.sleep(min(0.1, max(0.01, end - time.time())))
+
+    def pause_window_now(self):
+        """[v2.11] 现在是否处于「暂停挂机」时段(暂停点≤现在<恢复点)。
+        界面上失焦时已校验过: 恢复必须晚于暂停(同日窗口), 且窗口和打本后2小时无交集,
+        所以这里只做最简单的字符串比较。两个时间任一为空 = 不启用。"""
+        p, r = self.pause_at, self.resume_at
+        if not p or not r:
+            return False
+        now = self.now_hm()
+        return p <= now < r
 
     def request_pause(self):
         """用户点暂停：只标记。等当前怪打完、点了「返回游戏」才真正暂停。"""
@@ -7401,6 +7438,17 @@ class GameBot(DungeonMixin, QThread):
             if self.commission_due():
                 if not self.do_commission_phase(None):
                     break
+                continue
+
+            # ---- [v2.11] 暂停挂机时段(勾了挂机打怪才生效): 到暂停点停掉挂机刷怪,
+            # 窗口留给用户上手机玩, 到恢复点自动接着挂。按需求放在打本/押镖/委任调度
+            # 之后 —— 暂停时间段被校验为与「打本时间起2小时」无交集, 打本不会撞上暂停,
+            # 所以这里只管挂机打怪这一段, 不碰打本逻辑。 ----
+            if self.farm_on and self.pause_window_now():
+                self.sig_action.emit(self.name, "暂停挂机(%s恢复)" % self.resume_at)
+                self.log_throttled("pausewin", "已到暂停挂机时间(%s), 暂停挂机打怪(时段留给手机玩), %s自动恢复"
+                                   % (self.pause_at, self.resume_at), every=600)
+                self.nap(10)
                 continue
 
             if not self.farm_on:
@@ -8990,6 +9038,29 @@ class _LogWriterThread(threading.Thread):
         self.join(timeout=3)
 
 
+class _HmEdit(QLineEdit):
+    """「暂停挂机时间 / 恢复挂机时间」输入框(HH:mm)。
+    失焦时用 checker 校验: 返回 None = 合法; 返回文字 = 不合法, 清空输入框并弹出该文字。
+    合法格式是「HH:mm」(如 02:30 / 14:05), 留空 = 不启用该时段。"""
+
+    def __init__(self, checker, tip, parent=None):
+        super().__init__(parent)
+        self._checker = checker       # fn(text) -> None或错误提示文字
+        self.setPlaceholderText("00:00")
+        self.setClearButtonEnabled(True)
+        self.setFixedWidth(96)
+        self.setToolTip(tip)          # 鼠标悬浮提示
+
+    def focusOutEvent(self, event):
+        t = self.text().strip()
+        if t:
+            err = self._checker(t)
+            if err:
+                self.clear()          # 清空会触发 textChanged → on_param_changed, 配置同步写空
+                QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()), err, self)
+        super().focusOutEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -9421,6 +9492,27 @@ class MainWindow(QMainWindow):
                                 "满员有20%攻击加成）；全是满员就自己创建一支，等别人加入（加入不需要同意）")
         self.cb_team.toggled.connect(self.on_param_changed)
         r2.addWidget(self.cb_team)
+
+        # ---- [v2.11] 暂停挂机时段: 勾了「挂机打怪」才显示(取消勾选整组隐藏)。
+        # 到暂停点停掉挂机刷怪(窗口留给用户上手机玩), 到恢复点自动接着挂。
+        self.lb_pause = self._fld("暂停挂机时间")
+        self.lb_pause.setToolTip("暂停时间需要在打本时间2小时之后")
+        self.ed_pause = _HmEdit(self._pause_time_ok,
+                                "暂停时间需要在打本时间2小时之后")
+        self.ed_pause.textChanged.connect(self.on_param_changed)
+        r2.addWidget(self.lb_pause)
+        r2.addWidget(self.ed_pause)
+
+        self.lb_resume = self._fld("恢复挂机时间")
+        self.lb_resume.setToolTip("恢复挂机时间需大于暂停挂机时间，且不能在打本时间前30分钟")
+        self.ed_resume = _HmEdit(self._resume_time_ok,
+                                 "恢复挂机时间需大于暂停挂机时间，且不能在打本时间前30分钟")
+        self.ed_resume.textChanged.connect(self.on_param_changed)
+        r2.addWidget(self.lb_resume)
+        r2.addWidget(self.ed_resume)
+
+        # 勾选状态变化 → 显隐这组输入框(初次构建时默认勾着「挂机打怪」, 直接可见)
+        self.cb_farm.toggled.connect(self._update_pause_visible)
 
         r2.addStretch(1)
 
@@ -10319,6 +10411,93 @@ class MainWindow(QMainWindow):
                 out.append("修装URL和「%s」的修装URL是同一个令牌(修的是「%s」的装备)" % (other, other))
         return out
 
+    # ---------- [v2.11] 暂停挂机时段: 校验 + 显隐 ----------
+    @staticmethod
+    def _hm_parse(t):
+        """「HH:mm」→ 当天分钟数; 格式不对返回 None。"""
+        m = re.match(r"^(\d{1,2}):(\d{2})$", (t or "").strip())
+        if not m:
+            return None
+        h, mi = int(m.group(1)), int(m.group(2))
+        if h > 23 or mi > 59:
+            return None
+        return h * 60 + mi
+
+    def _dg_guard(self):
+        """打本保护窗 [起点, 终点) 的分钟数。
+        常规: [打本时间, 打本时间+2小时)。
+        跨天兜底(打本时间≥22:00, 加2小时超出当天): 副本按0点整点重置, 次日 00:00-02:00
+        也视为打本时段 —— 即保护窗延长为 [打本时间, 次日02:00), 终点按 1440+120 记。"""
+        dg = self._hm_parse(self.tm_dg.time().toString("HH:mm")) or 0
+        if dg >= 22 * 60:                       # ≥22:00 → 跨天, 次日 00:00-02:00 也算打本时段
+            return dg, 1440 + 120
+        return dg, dg + 120
+
+    def _window_hits_dg(self, p, r):
+        """暂停窗口 [暂停, 恢复+30分钟) 与打本保护窗是否有交集。
+        返回 None=无交集(贴边放行: 恢复+30正好=打本、暂停正好=打本+2小时/次日02:00都算合法);
+        'dg'=暂停那头撞进保护窗; 'pre'=恢复(+30分钟缓冲)那头伸进了保护窗;
+        'tail'=撞上跨天保护窗的次日尾巴(00:00-02:00)。"""
+        dg, end = self._dg_guard()              # end 可能是次日02:00(=1560, 跨天兜底)
+        if p >= dg:
+            # 暂停已在打本时间之后: 暂停只要还在保护窗内(或保护窗跨天)就是撞上
+            return 'dg' if (end > 1440 or p < end) else None
+        r_end = r + 30                      # 恢复时间+30分钟缓冲
+        if r_end > dg:
+            return 'dg' if r >= dg else 'pre'
+        # 兜底: 保护窗跨天时, 次日尾巴折算成当天 0点到(end-1440), 窗口撞上也算
+        return 'tail' if (end > 1440 and p < end - 1440) else None
+
+    def _pause_time_ok(self, t):
+        """校验暂停挂机时间。返回 None=合法, 返回文字=错误提示(失焦后清空并弹出)。"""
+        v = self._hm_parse(t)
+        if v is None:
+            return "时间格式是HH:mm(如02:30)"
+        rv = self._hm_parse(self.ed_resume.text())
+        if rv is not None and rv <= v:
+            return "暂停挂机时间需早于恢复挂机时间"
+        if rv is not None:
+            hit = self._window_hits_dg(v, rv)
+            if hit == 'dg':
+                return "暂停挂机时间段不能和打本时间起的2小时有交集"
+            if hit == 'pre':
+                return "恢复挂机时间不能设在打本时间前半小时内"
+            if hit == 'tail':
+                return "暂停挂机时间段不能设在跨天打本时段(00:00-02:00)内"
+        # 恢复时间还没填: 至少拦住「暂停本身落在打本后2小时里」
+        dg, end = self._dg_guard()
+        if v >= dg and (end >= 1440 or v < end):
+            return "暂停挂机时间需要在打本时间2小时后"
+        return None
+
+    def _resume_time_ok(self, t):
+        """校验恢复挂机时间。返回 None=合法, 返回文字=错误提示(失焦后清空并弹出)。"""
+        v = self._hm_parse(t)
+        if v is None:
+            return "时间格式是HH:mm(如02:30)"
+        p = self._hm_parse(self.ed_pause.text())
+        if p is None or v <= p:
+            return "恢复挂机时间需大于暂停挂机时间"
+        dg, end = self._dg_guard()
+        if v >= dg and (end >= 1440 or v < end):
+            return "恢复挂机时间段不能和打本时间起的2小时有交集"
+        if dg - 30 < v < dg:
+            # 恢复贴着打本(前半小时内): 加上30分钟缓冲会伸进打本时间, 一并拦下
+            return "恢复挂机时间不能设在打本时间前半小时内"
+        hit = self._window_hits_dg(p, v)
+        if hit == 'tail':
+            # 兜底: 保护窗跨天(打本≥22:00)时清晨的窗口可能撞上(00:00-02:00 也算打本时段)
+            return "恢复挂机时间段不能设在跨天打本时段(00:00-02:00)内"
+        if hit:
+            return "恢复挂机时间段不能和打本时间起的2小时有交集"
+        return None
+
+    def _update_pause_visible(self):
+        """「暂停/恢复挂机时间」只在勾了「挂机打怪」时显示。"""
+        vis = self.cb_farm.isChecked()
+        for w in (self.lb_pause, self.ed_pause, self.lb_resume, self.ed_resume):
+            w.setVisible(vis)
+
     def load_params(self, name):
         """把选中账号的参数和URL回填到顶部输入框（不触发写回）。"""
         cfg = self.roles.get(name, {})
@@ -10341,6 +10520,13 @@ class MainWindow(QMainWindow):
         self.tm_dg.blockSignals(True)
         self.tm_dg.setTime(QTime.fromString(str(cfg.get("dungeon_at", "00:00")), "HH:mm"))
         self.tm_dg.blockSignals(False)
+        # 暂停/恢复挂机时间(blockSignals 免得回填触发写回)
+        for w, v in ((self.ed_pause, cfg.get("pause_at", "")),
+                     (self.ed_resume, cfg.get("resume_at", ""))):
+            w.blockSignals(True)
+            w.setText(str(v or ""))
+            w.blockSignals(False)
+        self._update_pause_visible()   # cb_farm 的信号被 block 了, 显隐要手动同步
         self.render_sel_btn()
 
     def render_sel_btn(self):
@@ -10370,6 +10556,11 @@ class MainWindow(QMainWindow):
         cfg["commission_on"] = self.cb_commission.isChecked()
         cfg["team_auto"] = self.cb_team.isChecked()
         cfg["dungeon_at"] = self.tm_dg.time().toString("HH:mm")
+        # 暂停/恢复挂机时间: 只把格式合法的存进去(格式不对先当空, 失焦校验还会清一遍)
+        cfg["pause_at"] = (self.ed_pause.text().strip()
+                           if self._hm_parse(self.ed_pause.text()) is not None else "")
+        cfg["resume_at"] = (self.ed_resume.text().strip()
+                            if self._hm_parse(self.ed_resume.text()) is not None else "")
         self._save_cfg_soon()
         bot = self.bots.get(name)
         if bot and bot.running:
@@ -10382,6 +10573,8 @@ class MainWindow(QMainWindow):
             bot.commission_on = bool(cfg["commission_on"])
             bot.team_auto = bool(cfg["team_auto"])
             bot.dungeon_at = cfg["dungeon_at"]
+            bot.pause_at = cfg["pause_at"]      # 暂停时段改了也立刻生效
+            bot.resume_at = cfg["resume_at"]
             bot.dungeons = list(cfg.get("sel", []))
             if bot.dungeon_on and bot.dungeons and not bot.want_dungeon_now:
                 # 刚勾上「打副本」而今天还没打过 → 排队等打本时间到就打(不用等第二天)
@@ -11096,7 +11289,12 @@ class MainWindow(QMainWindow):
                 "escort_on": self.cb_escort.isChecked(),
                 "commission_on": self.cb_commission.isChecked(),
                 "team_auto": self.cb_team.isChecked(),
-                "dungeon_at": self.tm_dg.time().toString("HH:mm")})
+                "dungeon_at": self.tm_dg.time().toString("HH:mm"),
+                # 新账号的暂停/恢复挂机时间沿用界面当前这套(只存格式合法的)
+                "pause_at": (self.ed_pause.text().strip()
+                             if self._hm_parse(self.ed_pause.text()) is not None else ""),
+                "resume_at": (self.ed_resume.text().strip()
+                              if self._hm_parse(self.ed_resume.text()) is not None else "")})
         self.save_cfg()
         dup_r, dup_kind = self.repair_dup_owner(name)
         if dup_r:
@@ -11201,7 +11399,9 @@ class MainWindow(QMainWindow):
                       team_auto=cfg.get("team_auto", True),
                       dgcfg=role_dgc(cfg),
                       escort_on=cfg.get("escort_on", False),
-                      commission_on=cfg.get("commission_on", False))
+                      commission_on=cfg.get("commission_on", False),
+                      pause_at=cfg.get("pause_at", ""),
+                      resume_at=cfg.get("resume_at", ""))
         bot.sig_status.connect(self.on_status)
         bot.sig_action.connect(self.on_action)
         bot.sig_kill.connect(self.on_kill)
