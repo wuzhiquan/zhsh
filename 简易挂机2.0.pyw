@@ -45,13 +45,24 @@ from datetime import datetime
 #   2. CHANGELOG 最上面加一条【vX.Y】YYYY-MM-DD, 写清楚改了什么、为什么
 #   3. 改动的代码块注释里标上 [vX.Y], 便于日后按版本回溯
 #   4. 改动前先备份: 简易挂机2.0.pyw.bak_YYYYMMDD
-APP_VER = "2.9"
-APP_BUILD = "2026-12-19"        # 本次改动的日期(同一天多次改动只改这一处)
+APP_VER = "2.10"
+APP_BUILD = "2026-12-20"        # 本次改动的日期(同一天多次改动只改这一处)
 
 # 版本规则: 功能/逻辑改动次版本+0.1, 同一版本内的小调整只改 APP_BUILD 日期和 CHANGELOG,
 # 不升大版本号(后续依次 2.10 / 2.11 ...)。
-# 更新日志(唯一出处): 点界面左上角品牌区「v2.9 · 挂机+副本」弹出。每次改版在最上面加一条。
+# 更新日志(唯一出处): 点界面左上角品牌区「v2.10 · 挂机+副本」弹出。每次改版在最上面加一条。
 CHANGELOG = """\
+【v2.10】2026-12-20
+· 右上角「设置」新增「飞书通知…」「AI配置…」两个弹窗，不再手改 json。
+  【飞书通知】webhook / 加签secret / 总开关 / 副本完成 / 严重异常 / 错误日志行，
+  并补上 2.0 独有的准点汇报、每日晨报开关与时间（保存时合并写回，不丢原有字段）。
+  【AI配置】启用开关 / APIKey / 接口地址(base) / 模型名 / 超时 / 调用间隔。
+  【实现】参照「简易低级副本1.0」的弹窗写法；两个配置仍是每次使用时实时读取，
+  保存后运行中的账号下一轮就生效，无需重启。版本号 2.9→2.10。
+· 同日微调：菜单项文字写全为「飞书通知配置」「AI配置」（不再带…），菜单加宽并左对齐，
+  避免长文字折行看着像被截断；两个弹窗入口也设为 checkable（触发后立即取消勾选），
+  让文字起点与「运行参数/页面采集/夜/日」这些开关项对齐。
+
 【v2.9】2026-12-19
 · 新增「副本战斗用万能药」(参考简易低级副本1.0的实现思路, 只搬这一个功能)。
   【背景】万能药和神圣药水都解负面状态, 但对象不同: 神圣药水解「怪的」debuff(致残/替身/坚甲...),
@@ -8385,7 +8396,7 @@ QMenu {
     background: %(bg)s; color: %(text)s;
     border: 1px solid %(line_strong)s; border-radius: 8px; padding: 5px;
 }
-QMenu::item { padding: 6px 24px 6px 12px; border-radius: 6px; }
+QMenu::item { padding: 6px 24px 6px 12px; border-radius: 6px; text-align: left; }
 QMenu::item:selected { background: %(accsoft)s; color: %(accent)s; }
 
 /* ================= 滚动条(全界面统一) ================= */
@@ -9195,8 +9206,10 @@ class MainWindow(QMainWindow):
         self.btn_set = QPushButton("设置")
         self.btn_set.setObjectName("ghost")
         self.btn_set.setCursor(Qt.PointingHandCursor)
-        self.btn_set.setToolTip("界面设置：运行参数 · 背景配色")
+        self.btn_set.setToolTip("界面设置：运行参数 · 飞书通知 · AI配置 · 背景配色")
         menu = QMenu(self.btn_set)
+        # [v2.10] 菜单留够宽度, 长文字(页面采集(直达研究)/飞书通知配置)不折行，统一左对齐
+        menu.setMinimumWidth(220)
         # 「运行参数」原本是顶栏下方的一个按钮, 收进这里让顶栏与预览一致; 点了展开/收起参数折叠区
         self.act_runparam = menu.addAction("运行参数")
         self.act_runparam.setCheckable(True)
@@ -9208,6 +9221,18 @@ class MainWindow(QMainWindow):
         self.act_capture.setToolTip("勾上后：所有号请求到的每个游戏页面都会存档到「数据\\页面采集\\」"
                                     "(按参数去重)。用于研究游戏的直达URL规律，平时不用开。")
         self.act_capture.triggered.connect(self.on_capture_toggle)
+        menu.addSeparator()
+        # [v2.10] 飞书通知 / AI 配置弹窗(参考「简易低级副本1.0」的设置菜单)
+        # 这两项是「打开弹窗」不是开关，但 Qt 只会给 checkable 项留勾选标记的宽度；
+        # 设成 checkable 并在触发后立即取消，文字起点就和上面的开关项完全对齐。
+        a_feishu = menu.addAction("飞书通知配置")
+        a_feishu.setCheckable(True)
+        a_feishu.triggered.connect(lambda _c=False: a_feishu.setChecked(False))
+        a_feishu.triggered.connect(lambda _c=False: self.on_feishu())
+        a_ai = menu.addAction("AI配置")
+        a_ai.setCheckable(True)
+        a_ai.triggered.connect(lambda _c=False: a_ai.setChecked(False))
+        a_ai.triggered.connect(lambda _c=False: self.on_ai_cfg())
         menu.addSeparator()
         self.theme_actions = {}
         for nm in THEME_ORDER:
@@ -10654,6 +10679,153 @@ class MainWindow(QMainWindow):
         box.addButton(no, QMessageBox.NoRole)
         box.exec_()
         return box.clickedButton() is b_yes
+
+    # ---------- [v2.10] 飞书通知 / AI 配置弹窗（参考「简易低级副本1.0」） ----------
+    def on_feishu(self):
+        """右上角 设置 → 飞书通知…：改 配置/飞书通知.json。
+
+        合并写回（d = dict(cfg)）—— 2.0 还有 hourly / daily / daily_at 等字段，
+        不能像低级副本那样用固定几个键把整个 json 覆盖掉。
+        """
+        cfg = feishu_cfg()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("飞书通知")
+        dlg.setMinimumWidth(520)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(18, 16, 18, 14)
+        v.setSpacing(8)
+
+        t = QLabel("飞书通知"); t.setObjectName("dlgtitle")
+        v.addWidget(t)
+        note = QLabel("webhook 留空=不发；加签 secret 没有就留空。保存后立即生效，不用重启账号。")
+        note.setObjectName("dlgnote"); note.setWordWrap(True)
+        v.addWidget(note)
+
+        form = QFormLayout(); form.setSpacing(8)
+        ed_hook = QLineEdit(cfg.get("webhook", ""))
+        ed_secret = QLineEdit(cfg.get("secret", ""))
+        cb_en = QCheckBox("启用飞书通知")
+        cb_en.setChecked(bool(cfg.get("enabled", True)))
+        cb_dg = QCheckBox("副本打完推送(on_dungeon)")
+        cb_dg.setChecked(bool(feishu_opt("on_dungeon", True)))
+        cb_al = QCheckBox("严重异常推送(on_alert)")
+        cb_al.setChecked(bool(feishu_opt("on_alert", True)))
+        cb_er = QCheckBox("错误日志行推送(on_error)")
+        cb_er.setChecked(bool(feishu_opt("on_error", True)))
+        form.addRow(QLabel("webhook"), ed_hook)
+        form.addRow(QLabel("加签secret"), ed_secret)
+        form.addRow(cb_en); form.addRow(cb_dg); form.addRow(cb_al); form.addRow(cb_er)
+        v.addLayout(form)
+
+        # 2.0 独有的准点汇报 / 每日晨报，原本只能手改 json，一并放进来
+        h2 = QLabel("准点汇报 / 每日晨报"); h2.setObjectName("dlgnote")
+        v.addWidget(h2)
+        form2 = QFormLayout(); form2.setSpacing(8)
+        cb_hourly = QCheckBox("准点汇报(hourly)")
+        cb_hourly.setChecked(bool(feishu_opt("hourly", True)))
+        sp_hm = QSpinBox(); sp_hm.setRange(0, 59); sp_hm.setSuffix(" 分")
+        sp_hm.setValue(int(feishu_opt("hourly_min", 0) or 0))
+        cb_daily = QCheckBox("每日晨报(daily)")
+        cb_daily.setChecked(bool(feishu_opt("daily", True)))
+        ed_at = QLineEdit(str(feishu_opt("daily_at", "08:00") or "08:00"))
+        ed_at.setMaximumWidth(90)
+        cb_advice = QCheckBox("晨报让AI写建议(daily_advice)")
+        cb_advice.setChecked(bool(feishu_opt("daily_advice", True)))
+        form2.addRow(cb_hourly, sp_hm)
+        form2.addRow(cb_daily, ed_at)
+        form2.addRow(cb_advice)
+        v.addLayout(form2)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("保存")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
+        v.addWidget(bb)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        at = ed_at.text().strip() or "08:00"
+        try:
+            datetime.strptime(at, "%H:%M")
+        except Exception:
+            self._msg("提示", "晨报时间要写成 HH:MM（例如 08:00），已按 08:00 保存")
+            at = "08:00"
+        d = dict(cfg)                      # 保留文件里其它自定义字段
+        d.update({
+            "webhook": ed_hook.text().strip(),
+            "secret": ed_secret.text().strip(),
+            "enabled": cb_en.isChecked(),
+            "on_dungeon": cb_dg.isChecked(),
+            "on_alert": cb_al.isChecked(),
+            "on_error": cb_er.isChecked(),
+            "hourly": cb_hourly.isChecked(),
+            "hourly_min": sp_hm.value(),
+            "daily": cb_daily.isChecked(),
+            "daily_at": at,
+            "daily_advice": cb_advice.isChecked(),
+        })
+        _json_write(os.path.join(cfg_dir(), "飞书通知.json"), d, indent=2)
+
+    def on_ai_cfg(self):
+        """右上角 设置 → AI配置…：改 配置/AI配置.json（AI 只在规则全失手时兜底用）。"""
+        cfg = ai_cfg()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("AI配置")
+        dlg.setMinimumWidth(520)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(18, 16, 18, 14)
+        v.setSpacing(8)
+
+        t = QLabel("AI配置"); t.setObjectName("dlgtitle")
+        v.addWidget(t)
+        note = QLabel("只在规则全部失手时才调用 AI 从当前页挑链接；不填 Key 或关掉开关则完全不用。保存后立即生效。")
+        note.setObjectName("dlgnote"); note.setWordWrap(True)
+        v.addWidget(note)
+
+        form = QFormLayout(); form.setSpacing(8)
+        cb_on = QCheckBox("启用 AI 兜底")
+        cb_on.setChecked(bool(cfg.get("on", False)))
+        ed_key = QLineEdit(str(cfg.get("key", "") or ""))
+        ed_base = QLineEdit(str(cfg.get("base", "") or ""))
+        ed_model = QLineEdit(str(cfg.get("model", "") or ""))
+        sp_timeout = QSpinBox(); sp_timeout.setRange(1, 300); sp_timeout.setSuffix(" 秒")
+        try:
+            sp_timeout.setValue(int(cfg.get("timeout", 8) or 8))
+        except Exception:
+            sp_timeout.setValue(8)
+        sp_gap = QSpinBox(); sp_gap.setRange(1, 300); sp_gap.setSuffix(" 秒")
+        try:
+            sp_gap.setValue(int(cfg.get("gap", 8) or 8))
+        except Exception:
+            sp_gap.setValue(8)
+        form.addRow(cb_on)
+        form.addRow(QLabel("APIKey"), ed_key)
+        form.addRow(QLabel("接口地址(base)"), ed_base)
+        form.addRow(QLabel("模型名(model)"), ed_model)
+        form.addRow(QLabel("调用超时(timeout)"), sp_timeout)
+        form.addRow(QLabel("调用间隔(gap)"), sp_gap)
+        v.addLayout(form)
+
+        hint = QLabel("默认接口：智谱 GLM（OpenAI 兼容）；换成其它兼容服务时一并改 base 和 model。")
+        hint.setObjectName("dlgnote"); hint.setWordWrap(True)
+        v.addWidget(hint)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("保存")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
+        v.addWidget(bb)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        _json_write(os.path.join(cfg_dir(), "AI配置.json"), {
+            "on": cb_on.isChecked(),
+            "key": ed_key.text().strip(),
+            "base": ed_base.text().strip() or AI_DEFAULT["base"],
+            "model": ed_model.text().strip() or AI_DEFAULT["model"],
+            "timeout": sp_timeout.value(),
+            "gap": sp_gap.value(),
+        }, indent=2)
 
     # ---------- 副本设置弹窗 ----------
     def on_select_dungeons(self):
