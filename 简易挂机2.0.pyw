@@ -45,13 +45,23 @@ from datetime import datetime
 #   2. CHANGELOG 最上面加一条【vX.Y】YYYY-MM-DD, 写清楚改了什么、为什么
 #   3. 改动的代码块注释里标上 [vX.Y], 便于日后按版本回溯
 #   4. 改动前先备份: 简易挂机2.0.pyw.bak_YYYYMMDD
-APP_VER = "2.10"
+APP_VER = "2.11"
 APP_BUILD = "2026-12-20"        # 本次改动的日期(同一天多次改动只改这一处)
 
 # 版本规则: 功能/逻辑改动次版本+0.1, 同一版本内的小调整只改 APP_BUILD 日期和 CHANGELOG,
 # 不升大版本号(后续依次 2.10 / 2.11 ...)。
-# 更新日志(唯一出处): 点界面左上角品牌区「v2.10 · 挂机+副本」弹出。每次改版在最上面加一条。
+# 更新日志(唯一出处): 点界面左上角品牌区「v2.11 · 挂机+副本」弹出。每次改版在最上面加一条。
 CHANGELOG = """\
+【v2.11】2026-12-20
+· 设置菜单（运行参数下面）新增「清空今日副本已打记录」，参考「简易低级副本1.0」。
+  【用途】自检：手动清掉当前账号今天的已打记录，重启后（或运行中到打本时间）
+  会把勾选副本重新跑一遍；真实已打的会在过程中重新标记，避免漏打。
+  【实现】同时清 副本已打记录.json + 副本调度.json 的 last_run/tries，
+  否则 dungeon_due() 会按「今天已重试满3次」挡住，重跑不起来；运行中的账号同步清内存标志。
+  操作前弹确认框，清完写一条账号日志留痕。版本号 2.10→2.11。
+· 同日微调：副本已打记录.json 改用 2 空格缩进写盘（和「简易低级副本1.0」一致），
+  不再一整行挤在一起，方便直接打开查看。
+
 【v2.10】2026-12-20
 · 右上角「设置」新增「飞书通知…」「AI配置…」两个弹窗，不再手改 json。
   【飞书通知】webhook / 加签secret / 总开关 / 副本完成 / 严重异常 / 错误日志行，
@@ -2023,7 +2033,8 @@ def _read_done_all():
 
 def _write_done_all(d):
     # 顺手丢掉旧的「只有日期」条目(账号未知, 已无意义), 下次写入自动把文件理干净
-    _json_write(DONE_PATH, d, clean=True)
+    # [v2.11] 和「简易低级副本1.0」一样用 2 空格缩进落盘，别再挤成一行不方便查看
+    _json_write(DONE_PATH, d, indent=2, clean=True)
 
 
 def load_done(role):
@@ -9206,7 +9217,7 @@ class MainWindow(QMainWindow):
         self.btn_set = QPushButton("设置")
         self.btn_set.setObjectName("ghost")
         self.btn_set.setCursor(Qt.PointingHandCursor)
-        self.btn_set.setToolTip("界面设置：运行参数 · 飞书通知 · AI配置 · 背景配色")
+        self.btn_set.setToolTip("界面设置：运行参数 · 清空今日副本记录 · 飞书通知 · AI配置 · 背景配色")
         menu = QMenu(self.btn_set)
         # [v2.10] 菜单留够宽度, 长文字(页面采集(直达研究)/飞书通知配置)不折行，统一左对齐
         menu.setMinimumWidth(220)
@@ -9214,6 +9225,11 @@ class MainWindow(QMainWindow):
         self.act_runparam = menu.addAction("运行参数")
         self.act_runparam.setCheckable(True)
         self.act_runparam.triggered.connect(lambda _c=False: self.toggle_runparams())
+        # [v2.11] 自检用: 清空当前账号今日副本已打记录, 重跑一遍验证没打漏(参考1.0的设置菜单)
+        a_clear = menu.addAction("清空今日副本已打记录")
+        a_clear.setCheckable(True)          # 只为和上面开关项文字左边缘对齐, 触发后立即取消
+        a_clear.triggered.connect(lambda _c=False: a_clear.setChecked(False))
+        a_clear.triggered.connect(lambda _c=False: self.on_clear_done())
         # 页面采集(v2.4): 勾上后各号 fetch 到的页面都存档到「数据\页面采集\」, 研究直达URL用
         self.act_capture = menu.addAction("页面采集(直达研究)")
         self.act_capture.setCheckable(True)
@@ -10826,6 +10842,36 @@ class MainWindow(QMainWindow):
             "timeout": sp_timeout.value(),
             "gap": sp_gap.value(),
         }, indent=2)
+
+    def on_clear_done(self):
+        """[v2.11] 设置 → 清空今日副本已打记录（自检用，参考「简易低级副本1.0」）。
+
+        清掉当前账号今天的已打副本 + 今天的打本调度(last_run/tries)，这样下次启动
+        （或运行中的号到打本时间后）会重新跑一遍勾选副本；真实已打的会在跑的过程中
+        重新标记回来，用来验证没有打漏。
+
+        注意必须同时清 副本调度.json：只清已打记录的话，dungeon_due() 看到
+        last_run=今天且 tries 已用满，会用「今天已重试满3次」挡住，自检根本跑不起来。
+        """
+        name = self.cur
+        if not name:
+            self._msg("提示", "请先在左边点选一个账号")
+            return
+        if not self._ask("确认",
+                         "清空「%s」今日副本已打记录？\n"
+                         "到打本时间后会重新跑一遍勾选的副本；真实已打的会再标记回来。" % name,
+                         yes="清空"):
+            return
+        clear_done(name)
+        dg_state_set(name, last_run="", tries=0)
+        bot = self.bots.get(name)
+        if bot:
+            bot.dg_run_date = ""       # 运行中立即生效，不用等重启
+            bot.dg_tries = 0
+            bot.dg_retry_at = 0
+        self.on_bot_log(name, "已清空今日副本已打记录，下轮到打本时间后会重新打一遍")
+        if self.cur == name:
+            self.refresh_detail()      # 内部会顺带 render_sub()
 
     # ---------- 副本设置弹窗 ----------
     def on_select_dungeons(self):
