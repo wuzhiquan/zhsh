@@ -645,10 +645,22 @@ def feishu_opt(key, default=True):
     return default if v is None else v
 
 
-def feishu_send_async(title, msg):
-    """发飞书是网络请求(最长8秒), 别卡住界面线程 —— 丢后台线程发, 发不出去也不影响挂机。"""
+def feishu_send_async(title, msg, on_result=None):
+    """发飞书是网络请求(最长8秒), 别卡住界面线程 —— 丢后台线程发, 发不出去也不影响挂机。
+       on_result(可选): 发完回调 f(ok), 仅准点汇报用它做失败重试; 其它通知不传, 行为不变。"""
+    def _run():
+        ok = False
+        try:
+            ok = feishu_send(title, msg)
+        except Exception:
+            ok = False
+        if on_result:
+            try:
+                on_result(ok)
+            except Exception:
+                pass
     try:
-        threading.Thread(target=feishu_send, args=(title, msg), daemon=True).start()
+        threading.Thread(target=_run, daemon=True).start()
     except Exception:
         pass
 
@@ -675,8 +687,19 @@ def feishu_send(title, msg):
                 digestmod=hashlib.sha256).digest()).decode("utf-8")
             params = {"timestamp": ts, "sign": sign}
         text = "【%s】 %s\n%s" % (title, time.strftime("%Y-%m-%d %H:%M:%S"), msg)
-        requests.post(webhook, params=params,
-                      json={"msg_type": "text", "content": {"text": text}}, timeout=8)
+        resp = requests.post(webhook, params=params,
+                             json={"msg_type": "text", "content": {"text": text}}, timeout=8)
+        # 2026-12-21: 真正判断"飞书是否收到", 让准点/晨报/副本的重试能识别业务层失败。
+        # 以前只要请求没抛异常就 return True —— 飞书限流/签名错误会回 HTTP 200 但
+        # body 里 StatusCode≠0, 被误判成成功, 重试永远不会触发(13/14点漏报的可能根因)。
+        if getattr(resp, "status_code", 200) != 200:
+            return False
+        try:
+            j = resp.json()
+            if isinstance(j, dict) and int(j.get("StatusCode", 0) or 0) != 0:
+                return False
+        except Exception:
+            pass   # 解析不了 body 时保守按成功, 避免误判导致重复发骚扰用户
         return True
     except Exception:
         return False
@@ -9135,6 +9158,9 @@ class MainWindow(QMainWindow):
         self.day_dg = (self.rep_data.get("dg_drops") or {})   # 账号名 -> {物品: 数量}
         self.hour_snap = {}     # 账号名 -> 上次汇报时的挂机统计快照, 两者相减 = 本小时增量
         self.hour_key = ""      # 上次汇报的小时标记 "2026-09-25 16"
+        self.hour_sending = False   # 后台是否正在发本小时汇报(防止 20 秒 tick 重复发)
+        self.hour_send_fail = 0     # 本小时连续发送失败次数(>0 时汇报里提示一次, 便于发现漏报)
+        self._hour_pending_key = "" # 正在发送的那条汇报所属小时(成功时用它占坑, 避免跨小时边界误吞)
         self._fh_was_run = False  # 上一次检查时是否有账号在跑(用来发现"全部停止")
         self._fh_alerted_stop = False
         self._fh_user_stop = False  # 用户手动点过停止 → 别把"全部停止"当成异常来报
@@ -9174,6 +9200,16 @@ class MainWindow(QMainWindow):
             _at0h, _at0m = 8, 0
         self.daily_key = (time.strftime("%Y-%m-%d", _lt0)
                           if (_lt0.tm_hour, _lt0.tm_min) >= (_at0h, _at0m) else "")
+        # 晨报失败重试状态位(2026-12-21): 成功才占 daily_key, 失败下个 tick 重试。
+        self.daily_sending = False     # 后台是否正在生成/发送晨报(防重复起 worker)
+        self.daily_send_fail = 0       # 连续发送失败次数
+        self._daily_pending_day = ""   # 正在发送的那份晨报所属日期(成功时用它占坑)
+        self._daily_summary_cache = "" # 缓存的晨报内容, 重试复用不重复调 AI
+        self._daily_last_ok = None     # 后台回填的发送结果
+        # 副本汇报重试队列(2026-12-21): 发送失败不静默丢, 排队重试; 全在界面线程操作, 无竞态。
+        self.dg_notify_queue = []      # 待发 [{title, msg, fail}], 串行一条条发, 避开 3 秒节流
+        self.dg_notify_sending = False # 后台是否正在发队首那条
+        self._dg_notify_last_ok = None # 后台回填的发送结果
         if HAS_GUI:
             self.fh_timer = QTimer(self)
             self.fh_timer.setInterval(20000)
@@ -11599,24 +11635,33 @@ class MainWindow(QMainWindow):
 
     def _daily_worker(self, today, material):
         """后台线程: 调 AI 生成晨报 → 写本地留档 → 发飞书。
-        必须放后台 —— AI 写几百字要十几秒, 塞在 fh_tick(界面线程)里同步等会把界面冻住。"""
-        summary = ""
-        if feishu_opt("daily_advice", True):
-            summary = ai_ask(DAILY_PROMPT % material, timeout=40)
-            if summary:
-                summary = verify_claims(summary, material)     # 防忽悠: 回查每条结论的依据
-        if not summary:                                        # AI 没配/失败 → 退回纯统计, 保证每天有东西
-            summary = "（AI 未启用或调用失败，以下为原始统计）\n\n" + material
-        body = "【每日晨报】%s\n\n%s" % (today, summary)
-        try:
-            with open(os.path.join(log_dir(), "每日晨报_%s.txt" % today),
-                      "w", encoding="utf-8") as f:
-                f.write(body + "\n\n---------- 原始统计(供核对) ----------\n" + material)
-        except Exception:
-            pass
-        self._prune_daily_files()
+        必须放后台 —— AI 写几百字要十几秒, 塞在 fh_tick(界面线程)里同步等会把界面冻住。
+        2026-12-21: 加了失败重试 —— 生成内容缓存到 self._daily_summary_cache, 重试时
+        不再重复调 AI(省十几秒)、也不重复写留档; 发送结果回填 _daily_last_ok 由主线程回收。"""
+        summary = getattr(self, "_daily_summary_cache", "") or ""
+        if not summary:                                        # 第一次: 生成并写留档
+            if feishu_opt("daily_advice", True):
+                summary = ai_ask(DAILY_PROMPT % material, timeout=40)
+                if summary:
+                    summary = verify_claims(summary, material)     # 防忽悠: 回查每条结论的依据
+            if not summary:                                        # AI 没配/失败 → 退回纯统计, 保证每天有东西
+                summary = "（AI 未启用或调用失败，以下为原始统计）\n\n" + material
+            self._daily_summary_cache = summary                 # 缓存, 重试复用
+            body = "【每日晨报】%s\n\n%s" % (today, summary)
+            try:
+                with open(os.path.join(log_dir(), "每日晨报_%s.txt" % today),
+                          "w", encoding="utf-8") as f:
+                    f.write(body + "\n\n---------- 原始统计(供核对) ----------\n" + material)
+            except Exception:
+                pass
+            self._prune_daily_files()
+        ok = True                                              # 飞书没配好时只写留档, 视为完成不重试
         if feishu_ready() and feishu_opt("daily", True):
-            feishu_send("每日晨报", summary[:3500])
+            try:
+                ok = feishu_send("每日晨报", summary[:3500])
+            except Exception:
+                ok = False
+        self._daily_last_ok = ok                               # 回填结果, 主线程 tick 回收
 
     def build_hourly_report(self):
         """拼一条准点汇报文本。纯读界面状态, 不发网络, 方便离线预览。"""
@@ -11699,6 +11744,10 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         try:
+            self.fh_hourly_result()   # 回收准点汇报发送结果: 成功才占坑, 失败下个 tick 重试
+        except Exception:
+            pass
+        try:
             self.fh_check_all_stop()
         except Exception:
             pass
@@ -11717,6 +11766,14 @@ class MainWindow(QMainWindow):
             pass
         try:
             self.fh_check_daily()
+        except Exception:
+            pass
+        try:
+            self.fh_daily_result()   # 回收晨报发送结果: 成功才占坑, 失败下个 tick 重试
+        except Exception:
+            pass
+        try:
+            self.fh_dg_notify_tick()  # 副本汇报队列: 串行发送, 失败重试
         except Exception:
             pass
         # 顶栏「异常 N」/「距打本」跟着 20 秒巡检一起刷新
@@ -11869,26 +11926,60 @@ class MainWindow(QMainWindow):
         lt = time.localtime()
         key = time.strftime("%Y-%m-%d %H", lt)
         if key == self.hour_key:
-            return
+            return                     # 本小时已成功发出, 不重复
         if lt.tm_min < int(feishu_opt("hourly_min", 0) or 0):
             return                     # 还没到本小时的汇报分钟(默认0=整点)
-        self.hour_key = key
-        feishu_send_async("准点汇报", self.build_hourly_report())
-        # 汇报完把基准重置 → 下一小时算出来的才是"这一小时"的增量
-        self.hour_snap = {n: {"kills": (self.stats.get(n) or {}).get("kills", 0),
-                              "drops": dict((self.stats.get(n) or {}).get("drops") or {})}
-                          for n in self.order}
-        self.hour_dg = {}
+        if self.hour_sending:
+            return                     # 后台正在发(最长8秒), 等结果, 别重复发
+        # 后台线程只回填一个布尔结果, 状态变更全在界面线程这个 tick 里做, 避免跨线程改状态。
+        # 只在真正发出时才记 self.hour_key（见下方回调）—— 失败则下个 tick 自动重试同一小时。
+        report = self.build_hourly_report()
+        if self.hour_send_fail:
+            report += "\n\n(提示: 本小时准点汇报前 %d 次发送失败, 已自动重试)" % self.hour_send_fail
+        self.hour_sending = True
+        self._hour_pending_key = key
+
+        def _on_result(ok):
+            # 运行在后台线程, 只置结果标志; 真正推进 hour_key 由下一个 tick 完成。
+            self._hour_last_ok = ok
+
+        self._hour_last_ok = None
+        feishu_send_async("准点汇报", report, on_result=_on_result)
+
+    def fh_hourly_result(self):
+        """由 fh_tick 在 fh_check_hourly 之后调用: 回收后台发送结果, 成功才占坑/重置基准。"""
+        if not self.hour_sending:
+            return
+        ok = getattr(self, "_hour_last_ok", None)
+        if ok is None:
+            return                     # 还没发完, 继续等下一个 tick
+        self.hour_sending = False
+        if ok:
+            # 用"发送那条汇报时"的小时占坑, 而不是回收时刻——避免 59分发送、跨小时后回收时
+            # 把下一小时的汇报 Key 占掉。
+            self.hour_key = self._hour_pending_key or time.strftime("%Y-%m-%d %H")
+            self.hour_send_fail = 0
+            # 汇报完把基准重置 → 下一小时算出来的才是"这一小时"的增量
+            self.hour_snap = {n: {"kills": (self.stats.get(n) or {}).get("kills", 0),
+                                  "drops": dict((self.stats.get(n) or {}).get("drops") or {})}
+                              for n in self.order}
+            self.hour_dg = {}
+        else:
+            self.hour_send_fail += 1   # 失败不占 hour_key, 下个 tick 会重发同一小时
 
     def fh_check_daily(self):
         """每天到点(默认 08:00, 见 飞书通知.json 的 daily_at)发一次晨报。
-        界面线程只做「拼素材」这件快事, 调 AI + 发送甩给后台线程, 绝不卡界面。任何异常都不影响挂机。"""
+        界面线程只做「拼素材」这件快事, 调 AI + 发送甩给后台线程, 绝不卡界面。任何异常都不影响挂机。
+        2026-12-21: 改成「成功才占坑」—— 后台生成+发送期间用 daily_sending 拦住重复启动,
+        成功后才写 daily_key; 失败则下个 tick 重试(复用缓存内容, 不重复调 AI)。"""
         if not feishu_opt("daily", True):
             return
         lt = time.localtime()
         today = time.strftime("%Y-%m-%d", lt)
         if today == self.daily_key:
-            return
+            return                          # 今天已成功发出
+        if self.daily_sending:
+            return                          # 后台正在生成(AI 十几秒)或发送, 别重复起 worker
         at = str(feishu_opt("daily_at", "08:00") or "08:00")
         try:
             hh, mm = (int(x) for x in at.split(":")[:2])
@@ -11896,10 +11987,28 @@ class MainWindow(QMainWindow):
             hh, mm = 8, 0
         if (lt.tm_hour, lt.tm_min) < (hh, mm):
             return                          # 还没到今天的发送时间
-        self.daily_key = today              # 先占坑, 免得 20 秒后又触发一次
+        self.daily_sending = True
+        self._daily_pending_day = today
+        self._daily_last_ok = None
         material = self.build_daily_material()
         threading.Thread(target=self._daily_worker, args=(today, material),
                          daemon=True).start()
+
+    def fh_daily_result(self):
+        """由 fh_tick 调用: 回收晨报后台发送结果, 成功才占坑/清缓存, 失败下个 tick 重试。"""
+        if not self.daily_sending:
+            return
+        ok = getattr(self, "_daily_last_ok", None)
+        if ok is None:
+            return                          # 后台还在生成/发送
+        self.daily_sending = False
+        if ok:
+            # 用发起那天的日期占坑, 避免 08:00 生成到 09:00 才回收时误吞下一天。
+            self.daily_key = self._daily_pending_day or time.strftime("%Y-%m-%d")
+            self.daily_send_fail = 0
+            self._daily_summary_cache = ""   # 发成功, 清缓存, 留待明天重新生成
+        else:
+            self.daily_send_fail += 1        # 失败不占坑, 下个 tick 重试同一天(复用缓存)
 
     def fh_check_all_stop(self):
         """本来有号在跑, 忽然一个都不跑了 → 多半是线程崩了, 立刻推一条。
@@ -12094,7 +12203,47 @@ class MainWindow(QMainWindow):
                 for it, q in sorted(all_dg.items(), key=lambda kv: (-kv[1], kv[0])):
                     lines.append("· %s × %d" % (it, q))
                 body += "\n" + "\n".join(lines)
-            feishu_send_async("副本一轮打完", body)
+            # 2026-12-21: 入队而不是直接发 —— 失败可重试; 串行发送避开 3 秒节流。
+            # on_dgdone 由 Qt 信号在主线程执行, 这里动队列没有跨线程竞态。
+            if len(self.dg_notify_queue) >= 30:   # 飞书长时间不通时别无限堆积, 丢最老的一条
+                self.dg_notify_queue.pop(0)
+            self.dg_notify_queue.append({"title": "副本一轮打完", "msg": body, "fail": 0})
+
+    def fh_dg_notify_tick(self):
+        """由 fh_tick 调用: 串行发送副本汇报队列; 成功出队, 失败下轮重试。
+        先回收上一次结果, 再决定要不要发下一条 —— 全程在界面线程, 后台只回填 bool。"""
+        # ① 回收后台发送结果
+        if self.dg_notify_sending:
+            ok = getattr(self, "_dg_notify_last_ok", None)
+            if ok is None:
+                return                          # 还在发(最长8秒), 这一轮不动
+            self.dg_notify_sending = False
+            if ok:
+                if self.dg_notify_queue:
+                    self.dg_notify_queue.pop(0)  # 成功: 出队
+            else:
+                if self.dg_notify_queue:
+                    self.dg_notify_queue[0]["fail"] += 1
+            return                              # 一轮只推进一条, 天然错开 3 秒节流
+        # ② 没有在发且队列非空 → 发队首
+        if not self.dg_notify_queue:
+            return
+        if not feishu_ready() or not feishu_opt("on_dungeon", True):
+            return
+        item = self.dg_notify_queue[0]
+        if item["fail"] >= 30:                  # 失败 30 次(约10分钟)仍发不出, 放弃这条
+            self.dg_notify_queue.pop(0)
+            return
+        msg = item["msg"]
+        if item["fail"]:
+            msg += "\n\n(提示: 本条副本汇报前 %d 次发送失败, 已自动重试)" % item["fail"]
+        self.dg_notify_sending = True
+        self._dg_notify_last_ok = None
+
+        def _on_result(ok):
+            self._dg_notify_last_ok = ok        # 后台线程只置结果
+
+        feishu_send_async(item["title"], msg, on_result=_on_result)
 
     def on_alert(self, name, text):
         """账号报上来的严重异常(连续掉线重试等) → 即时推飞书(开关: on_alert)。"""
