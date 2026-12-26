@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import html as html_mod
 import threading
+import collections
 import queue
 import tempfile
 import random
@@ -45,13 +46,48 @@ from datetime import datetime
 #   2. CHANGELOG 最上面加一条【vX.Y】YYYY-MM-DD, 写清楚改了什么、为什么
 #   3. 改动的代码块注释里标上 [vX.Y], 便于日后按版本回溯
 #   4. 改动前先备份: 简易挂机2.0.pyw.bak_YYYYMMDD
-APP_VER = "2.12"
-APP_BUILD = "2026-12-20"        # 本次改动的日期(同一天多次改动只改这一处)
+APP_VER = "2.15"
+APP_BUILD = "2026-12-26"        # 本次改动的日期(同一天多次改动只改这一处)
 
 # 版本规则: 功能/逻辑改动次版本+0.1, 同一版本内的小调整只改 APP_BUILD 日期和 CHANGELOG,
 # 不升大版本号(后续依次 2.10 / 2.11 ...)。
 # 更新日志(唯一出处): 点界面左上角品牌区「v2.12 · 挂机+副本」弹出。每次改版在最上面加一条。
 CHANGELOG = """\
+【v2.15】2026-12-26
+· 限流观测日志改为固定文件名 `日志/限流观测.log`，每天覆盖重写，不再按天备份
+  （参考账号运行日志的写法，避免长期累积到几个 GB）。实现：obs_worker() 按当天日期
+  对比 OBS_DAY，跨天或程序重启后的第一次刷盘用 "w" 覆盖，其余用 "a" 追加；
+  当天多次重启也会直接覆盖当天旧数据。原有 `限流观测_YYYYMMDD.log` 不再生成，
+  历史文件不自动删除，需要清理可手动删。版本号 2.14→2.15。
+
+【v2.14】2026-12-26
+· 防刷页退避从「固定 3/6/12/24/60 秒指数退避」改为「探测式短冷却」（本轮只改这一处，
+  其余挂机逻辑、REQ_MIN_GAP、请求链、v2.13 观测埋点全部原样保留，便于前后日志直接对比）。
+  【依据】v2.13 观测日志(21:26-21:36)：59 次风暴里 57 次是 n=1、dur=3.8~4.0 秒，
+  6/12/24/60 秒退避从未用上；3 号段命中后 1 秒内仍有 12.7 个请求也没引发二次触底，
+  单号睡醒后 4 秒内 8.8 个请求同样正常 → 服务器命中后约 1~2 秒即恢复，3.9 秒里大半是白等。
+  实测每只怪仅 2 个请求(req/kill=2.03/2.06)，已无可省请求；HIT≈BREAK 说明闸门退避正常触发，
+  故本轮不动速率、不动错峰、不动请求链。
+  【改法】throttle_backoff(): 1.2s 起步, 连续命中才 1.2→2.0→3.0→4.0s 封顶；
+  用递增兜底防止冷却太短造成二次触底。throttle_hits 的清零策略(击杀即清零)本轮保守不动 ——
+  95% 风暴是 n=1, 改它几乎无收益却有风险, 留到二阶段按实测再定。
+  【验证】跑单号 5 分钟 + 3 号 5 分钟, 对比 kill/s、STORM 次数与 dur、n=2 占比、
+  零请求秒占比；净击杀数/10 分钟是唯一硬指标。版本号 2.13→2.14。
+
+【v2.13】2026-12-26
+· 新增「限流只读观测」埋点（只记录，不改任何请求速率 / 退避 / 打怪逻辑）。
+  【用途】采 10 分钟真实数据，反推服务器防刷页的限流配额（桶容量 B / 回补速率 R），
+  确认配额是按 IP 还是按账号，并验证「短冷却 + 省掉每轮重进失效令牌」两项优化的参数。
+  【采集点】全局唯一请求出口 gated_request() 记每个请求的发出时刻与防刷页命中；
+  note_throttle() 记真正造成打断的次数；end_throttle_storm() 记风暴规模/持续秒数；
+  report_kill() 记击杀，用于算「每只怪几个请求」。
+  【产出】日志/限流观测.log（[v2.15] 改为固定文件名、每天覆盖重写）：每秒一行 SEC
+  （req/hit/kill/storm/gap/按线程分布），另有 HIT / BREAK / STORM 带毫秒的事件行。
+  后台线程每秒刷盘，锁内只做计数，异常全部吞掉，不影响挂机。
+  只在跑界面的子进程启动（看门狗父进程不写观测文件）。
+  【注意】本版行为与 v2.12 完全一致，账号日志过滤规则未动，防刷行仍只在界面运行日志卡可见。
+  版本号 2.12→2.13。
+
 【v2.12】2026-12-20
 · 运行参数栏（「自动组队」后面）新增「暂停挂机时间」「恢复挂机时间」两个输入框（HH:mm）。
   【用途】勾了「挂机打怪」时，到暂停点停止挂机刷怪——这个窗口留给你上手机操作账号；
@@ -281,6 +317,161 @@ REQ_GAP_MAX = 0.040         # 上限 40ms(被打时最慢退避到这)
 REQ_CLEAN_STREAK = [0]      # 连续干净请求计数, 用于逐步提速
 
 
+# ============================================================
+# [v2.13] 限流只读观测 —— 只记录, 不改任何请求速率/退避/打怪逻辑
+#   目的: 采 10 分钟真实数据, 拟合服务器限流配额(桶容量 B / 回补速率 R),
+#   并判定配额是按 IP 还是按账号。写盘全在后台线程, 锁内只做计数, 异常一律吞掉。
+#   产出: 日志/限流观测.log ([v2.15] 固定文件名, 每天覆盖重写, 不按天备份)
+#     SEC 行(每秒一条): req=请求数 hit=防刷页命中 kill=击杀 storm=风暴次数
+#                        gap=当前最小间隔 by=[按线程分布]
+#     事件行(带毫秒):   HIT(请求层命中) / BREAK(真的打断) / STORM(风暴汇总)
+#   HIT 与 BREAK 分开记, 是为了验证「r.text 编码不一致导致 req_backoff 没触发」的猜想:
+#   若 BREAK 明显多于 HIT, 说明闸门没认出防刷页。
+# ============================================================
+OBS_LOCK = threading.RLock()
+OBS_REQ_TS = collections.deque(maxlen=4000)   # 最近请求的「发出时刻」
+OBS_LINES = collections.deque()               # 待写盘文本行
+OBS_CUR = {"sec": 0, "req": 0, "by": {}, "hit": 0, "kill": 0, "storm": 0}
+OBS_STARTED = [False]
+OBS_DAY = [""]           # [v2.15] 当前已写入的日期, 跨天/重启时覆盖重写 限流观测.log
+
+
+def _obs_thr():
+    try:
+        return threading.current_thread().name
+    except Exception:
+        return "?"
+
+
+def _obs_roll(s):
+    """锁内调用: 把上一秒汇总成 SEC 行, 然后开新一秒。空秒也要写, 才能看清退避空窗。"""
+    try:
+        o = OBS_CUR
+        if o["sec"]:
+            by = " ".join("%s:%d" % kv for kv in sorted(o["by"].items()))
+            OBS_LINES.append("%s SEC req=%d hit=%d kill=%d storm=%d gap=%.3f by=[%s]" % (
+                time.strftime("%H:%M:%S", time.localtime(o["sec"])),
+                o["req"], o["hit"], o["kill"], o["storm"], REQ_MIN_GAP, by))
+        o["sec"] = s
+        o["req"] = 0
+        o["hit"] = 0
+        o["kill"] = 0
+        o["storm"] = 0
+        o["by"] = {}
+    except Exception:
+        pass
+
+
+def _obs_event(text):
+    """打一条带毫秒的事件行(可从已持锁处调用, RLock 可重入)。"""
+    try:
+        t = time.time()
+        with OBS_LOCK:
+            if OBS_CUR["sec"] != int(t):
+                _obs_roll(int(t))
+            OBS_LINES.append("%s.%03d %s" % (
+                time.strftime("%H:%M:%S", time.localtime(t)),
+                int((t % 1) * 1000), text))
+    except Exception:
+        pass
+
+
+def obs_req():
+    """[v2.13] 请求真正发出前记一个时刻 + 本秒计数。"""
+    try:
+        t = time.time()
+        th = _obs_thr()
+        with OBS_LOCK:
+            OBS_REQ_TS.append(t)
+            if OBS_CUR["sec"] != int(t):
+                _obs_roll(int(t))
+            OBS_CUR["req"] += 1
+            OBS_CUR["by"][th] = OBS_CUR["by"].get(th, 0) + 1
+    except Exception:
+        pass
+
+
+def obs_hit(src):
+    """[v2.13] 请求层命中防刷页: 记命中前 1 秒 / 3 秒的请求数(用于拟合配额)。"""
+    try:
+        t = time.time()
+        th = _obs_thr()
+        with OBS_LOCK:
+            n1 = sum(1 for x in OBS_REQ_TS if t - x <= 1.0)
+            n3 = sum(1 for x in OBS_REQ_TS if t - x <= 3.0)
+            if OBS_CUR["sec"] != int(t):
+                _obs_roll(int(t))
+            OBS_CUR["hit"] += 1
+            _obs_event("HIT thr=%s src=%s last1s=%d last3s=%d gap=%.3f" % (
+                th, src, n1, n3, REQ_MIN_GAP))
+    except Exception:
+        pass
+
+
+def obs_break(n):
+    """[v2.13] 防刷页真的造成了一次攻击打断。"""
+    _obs_event("BREAK thr=%s n=%d" % (_obs_thr(), n))
+
+
+def obs_kill():
+    """[v2.13] 打死一只怪, 用于算「每只怪几个请求」。"""
+    try:
+        with OBS_LOCK:
+            t = time.time()
+            if OBS_CUR["sec"] != int(t):
+                _obs_roll(int(t))
+            OBS_CUR["kill"] += 1
+    except Exception:
+        pass
+
+
+def obs_storm(n, dur):
+    """[v2.13] 一次限流风暴结束: 记规模与持续秒数(即退避空窗)。"""
+    try:
+        with OBS_LOCK:
+            OBS_CUR["storm"] += 1
+            _obs_event("STORM thr=%s n=%d dur=%.1f" % (_obs_thr(), n, dur))
+    except Exception:
+        pass
+
+
+def obs_worker():
+    """[v2.13] 后台每秒刷盘一次; 补足没有请求的空秒。
+    [v2.15] 固定写 日志/限流观测.log, 每天覆盖重写(跨天或重启后第一次刷盘用 "w"),
+    不按天备份, 参考账号运行日志的写法, 避免长期累积到几个 GB。"""
+    path = os.path.join(log_dir(), "限流观测.log")
+    while True:
+        time.sleep(1.0)
+        try:
+            with OBS_LOCK:
+                s = int(time.time())
+                if OBS_CUR["sec"] and OBS_CUR["sec"] < s:
+                    _obs_roll(s)
+                lines = list(OBS_LINES)
+                OBS_LINES.clear()
+            if lines:
+                today = time.strftime("%Y%m%d", time.localtime(s))
+                mode = "w" if OBS_DAY[0] != today else "a"
+                with open(path, mode, encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+                OBS_DAY[0] = today
+        except Exception:
+            pass
+
+
+def obs_start():
+    """[v2.13] 只在真正跑界面的子进程里启动一次(看门狗父进程不写观测文件)。"""
+    with OBS_LOCK:
+        if OBS_STARTED[0]:
+            return
+        OBS_STARTED[0] = True
+    try:
+        threading.Thread(target=obs_worker, daemon=True, name="限流观测").start()
+        _obs_event("OBS_START ver=%s pid=%d" % (APP_VER, os.getpid()))
+    except Exception:
+        pass
+
+
 def req_backoff():
     """命中防刷页(限流) → 最小间隔 ×1.5, 封顶 40ms, 并清零干净计数。"""
     global REQ_MIN_GAP
@@ -314,9 +505,11 @@ def gated_request(sess, method, url, timeout=15, **kw):
         REQ_LAST[0] = max(now, REQ_LAST[0]) + REQ_MIN_GAP
     if wait > 0:
         time.sleep(wait)
+    obs_req()                     # [v2.13] 只读观测: 记请求发出时刻(不改速率)
     r = sess.request(method, url, timeout=timeout, verify=False, **kw)
     try:
         if is_throttled(getattr(r, "text", "") or ""):
+            obs_hit("gated")      # [v2.13] 只读观测: 记命中前 1s/3s 的请求数
             req_backoff()
         else:
             req_recover()
@@ -6772,22 +6965,22 @@ class GameBot(DungeonMixin, QThread):
         if self.throttle_hits == 0:
             self._storm_start = time.time()
         self.throttle_hits += 1
+        obs_break(self.throttle_hits)   # [v2.13] 只读观测: 记一次真实打断
         return self.throttle_hits
 
     def throttle_backoff(self):
-        """防刷页退避秒数(2026-10-13 新增)。
+        """[v2.14] 防刷页退避秒数 → 探测式短冷却。
 
-        旧逻辑被打断后只 nap(round_gap=0.05秒) 就立刻重进遇怪URL —— 等于在服务器已经
-        明确限流的情况下继续以 20 次/秒硬刷, 只会把限流越打越死。日志实锤: 2026-10-13
-        00:37~04:03 三个号连续 3.5 小时只有防刷打断、一只怪都没打死(挂机击杀行 0 条),
-        就是因为每次只等 0.05 秒又撞上去。
-
-        这里按「本次风暴里连续被打断第几次」指数退避, 封顶 60 秒:
-            第1次 3s → 第2次 6s → 第3次 12s → 第4次 24s → 第5次起 60s
-        风暴一结束(打死一只怪 / 页面恢复正常) throttle_hits 归零, 退避自动回到 3 秒。
-        只影响防刷分支, 正常打怪的节奏(round_gap)一行没动。"""
+        历史: 2026-10-13 从 0.05 秒改成 3/6/12/24/60 秒指数退避, 是为了避免「限流中继续
+        20 次/秒硬刷」导致 3.5 小时零击杀。但 v2.13 观测日志(2026-12-26)实测:
+          59 次风暴里 57 次是 n=1、dur=3.8~4.0 秒, 6/12/24/60 秒从未用上;
+          3 号段命中后 1 秒内仍有 12.7 个请求也没引发二次触底, 单号睡醒后 4 秒内
+          8.8 个请求同样正常 —— 服务器命中后约 1~2 秒即恢复, 3.9 秒里大半是白等。
+        所以改为「睡一小下就探测页面, 真又被打才逐级加长」, 封顶 4 秒:
+            第1次 1.2s → 第2次 2.0s → 第3次 3.0s → 第4次起 4.0s
+        只影响防刷分支, 正常打怪节奏(round_gap)、REQ_MIN_GAP、请求链一行没动。"""
         n = max(1, int(self.throttle_hits or 1))
-        return float(min(60, 3 * (2 ** (n - 1))))
+        return float([1.2, 2.0, 3.0, 4.0][min(n, 4) - 1])
 
     def end_throttle_storm(self):
         """一次限流风暴结束 → 把「被打断几次、卡了多久」汇总成一条日志。
@@ -6801,6 +6994,7 @@ class GameBot(DungeonMixin, QThread):
             return
         dur = (time.time() - self._storm_start) if self._storm_start else 0.0
         self._storm_start = 0
+        obs_storm(n, max(0.0, dur))   # [v2.13] 只读观测: 记风暴规模/空窗秒数
         self.log("限流风暴结束: 本次被防刷页打断 %d 次, 持续 %.1f 秒" % (n, max(0.0, dur)))
 
     def nap(self, sec):
@@ -7780,6 +7974,7 @@ class GameBot(DungeonMixin, QThread):
         self.go_home("(启动校准位置)")
 
     def report_kill(self, page):
+        obs_kill()                # [v2.13] 只读观测: 记一次击杀
         self.kills_since_sell += 1
         self.nonbattle = 0
         nm = monster_name(page)
@@ -12442,6 +12637,7 @@ def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication([])
+    obs_start()                 # [v2.13] 只读观测: 只在本界面子进程启动, 看门狗父进程不写
     # 目录分类迁移: 老版本平铺在脚本根目录的配置/数据/日志文件搬进对应子目录。
     # 放在 MainWindow 之前 —— 读配置/写日志的第一笔就要用新路径。幂等, 服务器更新后
     # 首次启动自动把服务器上的旧文件归位, 不用人工搬。
